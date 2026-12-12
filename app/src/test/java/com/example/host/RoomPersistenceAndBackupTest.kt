@@ -35,6 +35,7 @@ import com.exammaker.engine.model.TrueFalsePayload
 import com.exammaker.engine.persistence.AuditChainHasher
 import com.exammaker.engine.persistence.SimulatedCommitFailureException
 import com.exammaker.engine.policy.MutableTestClock
+import com.exammaker.engine.teacher.MakeUpExamRequest
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
@@ -676,6 +677,139 @@ class RoomPersistenceAndBackupTest {
       cleanStore.close()
       context.deleteDatabase(sourceDbName)
       context.deleteDatabase(cleanDbName)
+    }
+  }
+
+  private fun seedV2Database(context: Context, dbName: String, runtimeStatus: String) {
+    seedV1Database(context, dbName, runtimeStatus)
+    val dbFile = context.getDatabasePath(dbName)
+    SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+      db.execSQL("ALTER TABLE host_meta ADD COLUMN cleanShutdown INTEGER NOT NULL DEFAULT 1")
+      db.execSQL("ALTER TABLE host_meta ADD COLUMN lastBackupAtMs INTEGER")
+      db.execSQL("ALTER TABLE host_meta ADD COLUMN lastCheckpointAtMs INTEGER")
+      db.execSQL(
+        """
+        CREATE TABLE IF NOT EXISTS `backup_history` (
+          `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+          `createdAtMs` INTEGER NOT NULL,
+          `kind` TEXT NOT NULL,
+          `destinationLabel` TEXT NOT NULL,
+          `payloadSha256Hex` TEXT NOT NULL,
+          `sizeBytes` INTEGER NOT NULL,
+          `success` INTEGER NOT NULL,
+          `detail` TEXT NOT NULL
+        )
+        """.trimIndent(),
+      )
+      db.version = 2
+    }
+  }
+
+  @Test
+  fun `S6 real SQLite MIGRATION_2_3 preserves v2 rows, adds section column, and passes integrity checks`() = runBlocking(Dispatchers.IO) {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val dbName = "s6_migration_v2_v3.db"
+    seedV2Database(context, dbName, runtimeStatus = "PAUSED")
+
+    val db = ExamHostDatabase.openPersistent(context, dbName)
+    val store = RoomExamStore(db)
+    try {
+      val report = store.runIntegrityAndRecoveryCheck()
+      assertTrue(report.isHealthy)
+      assertEquals(ExamStatus.PAUSED, report.examStatus)
+      val migratedStudent = store.findByStudentId("S9001")
+      assertNotNull(migratedStudent)
+      assertEquals("", migratedStudent!!.section)
+
+      // Updating section persists cleanly on v3 schema
+      store.upsert(migratedStudent.copy(section = "Section-B"))
+      assertEquals("Section-B", store.findByStudentId("S9001")!!.section)
+    } finally {
+      store.close()
+      context.deleteDatabase(dbName)
+    }
+  }
+
+  @Test(expected = ActiveExamMigrationBlockedException::class)
+  fun `S6 migration from v2 to v3 is blocked when existing database has ACTIVE exam`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val dbName = "s6_migration_v2_v3_blocked_active.db"
+    seedV2Database(context, dbName, runtimeStatus = "ACTIVE")
+    try {
+      ExamHostDatabase.openPersistent(context, dbName)
+    } finally {
+      context.deleteDatabase(dbName)
+    }
+  }
+
+  @Test
+  fun `S6 RoomExamStore resetForMakeUpExam clears child rows under ON DELETE RESTRICT while preserving audit chain and admin tokens`() = runBlocking(Dispatchers.IO) {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val dbName = "s6_makeup_room_test.db"
+    context.deleteDatabase(dbName)
+
+    val clock = MutableTestClock(1_765_526_000_000L)
+    val keyProvider = InMemoryReceiptKeyProvider(ByteArray(32) { (it + 29).toByte() })
+    val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = 1_000)
+
+    val db = ExamHostDatabase.openPersistent(context, dbName)
+    val store = RoomExamStore(db)
+    val engine = buildEngineOverRoom(store, clock, keyProvider)
+
+    try {
+      store.saveExamDefinition(createSampleExam())
+      val s1Salt = pinHasher.newSaltHex()
+      val s2Salt = pinHasher.newSaltHex()
+      store.upsert(RosterEntry("S1", "Present", pinHasher.hashPin("1111", s1Salt), s1Salt, section = "A"))
+      store.upsert(RosterEntry("S2", "Absent", pinHasher.hashPin("2222", s2Salt), s2Salt, section = "A"))
+
+      val adminToken = "admin_s6_room_tok"
+      store.saveAdminToken(
+        AdminTokenRecord(TokenGenerator.hashTokenHex(adminToken), "teacher_1", clock.nowMs() + 7_200_000L),
+      )
+
+      engine.startExam(adminToken)
+      val login = engine.login(LoginRequest("CHM900", "S1", "1111", 1), "192.168.1.90")
+      val bearer = "Bearer ${login.sessionToken}"
+      engine.confirmIdentity(bearer)
+      engine.submitAnswers(
+        bearer,
+        512,
+        AnswerBatchRequest(
+          listOf(
+            AnswerEvent("mk-e1", "exam_wal_2026", login.sessionId, "q1", 1, clock.nowMs() + 50, 1, SingleChoicePayload(selected = "a")),
+          ),
+        ),
+      )
+      engine.submitExam(bearer, SubmissionRequest(login.sessionId, "mk-sub-1"))
+      engine.endExam(adminToken)
+
+      val auditCountBefore = store.listAuditEntries().size
+
+      val makeUp = engine.createMakeUpExam(
+        adminToken,
+        MakeUpExamRequest(
+          newTitle = "Chemistry Make-Up",
+          newJoinCode = "CHM901",
+          sectionName = "Make-Up",
+          durationMinutes = 45,
+        ),
+      )
+      assertEquals(1, makeUp.studentCount)
+      assertEquals("S2", makeUp.generatedPins.single().studentId)
+
+      // Database integrity, foreign keys, audit chain, and teacher token remain healthy and intact
+      val report = store.runIntegrityAndRecoveryCheck()
+      assertTrue(report.isHealthy)
+      assertEquals(ExamStatus.NOT_STARTED, report.examStatus)
+      assertEquals(1, report.rosterCount)
+      assertEquals(0, report.sessionCount)
+      assertEquals(0, report.answerEventCount)
+      assertTrue(report.auditEntryCount > auditCountBefore)
+      assertNotNull(store.findAdminByTokenHash(TokenGenerator.hashTokenHex(adminToken)))
+    } finally {
+      store.close()
+      context.deleteDatabase(dbName)
     }
   }
 }

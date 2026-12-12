@@ -35,7 +35,7 @@ abstract class ExamHostDatabase : RoomDatabase() {
 
   companion object {
     const val DATABASE_NAME = "exammaker_host.db"
-    const val CURRENT_VERSION = 2
+    const val CURRENT_VERSION = 3
 
     /**
      * Real versioned migration from v1 (initial exam host tables) to v2:
@@ -65,6 +65,19 @@ abstract class ExamHostDatabase : RoomDatabase() {
           )
           """.trimIndent(),
         )
+      }
+    }
+
+    /**
+     * Real versioned migration from v2 to v3 (Milestone S6):
+     * - Adds `section` column (default empty string) to `roster_entries` for classroom sections.
+     *
+     * Destructive migration is NEVER enabled: all existing answers, submissions, and audit rows
+     * remain intact.
+     */
+    val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE roster_entries ADD COLUMN section TEXT NOT NULL DEFAULT ''")
       }
     }
 
@@ -110,7 +123,7 @@ abstract class ExamHostDatabase : RoomDatabase() {
 
       return Room.databaseBuilder(appCtx, ExamHostDatabase::class.java, dbName)
         .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-        .addMigrations(MIGRATION_1_2)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
         .addCallback(sqlitePragmasCallback())
         .build()
     }

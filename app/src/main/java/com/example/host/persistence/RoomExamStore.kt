@@ -151,6 +151,24 @@ class RoomExamStore(
     )
   }
 
+  override fun resetForMakeUpExam(newExam: ExamDefinition, newRoster: List<RosterEntry>) {
+    // Delete child tables before parents to satisfy PRAGMA foreign_keys = ON.
+    // Intentionally preserve audit_entries and admin_tokens so the tamper-evident
+    // audit chain and active teacher session remain intact across make-up exams.
+    dao.clearLifecycleEvents()
+    dao.clearSubmissions()
+    dao.clearAnswerEvents()
+    dao.clearAcceptedAnswers()
+    dao.clearSessions()
+    dao.clearAlerts()
+    dao.clearRoster()
+    dao.clearExamDefinition()
+
+    saveExamDefinition(newExam)
+    saveRuntimeState(ExamRuntimeState())
+    newRoster.forEach { dao.upsertRoster(it.toEntity()) }
+  }
+
   // --- RosterRepository ---
 
   override fun findByStudentId(studentId: String): RosterEntry? =
@@ -595,6 +613,7 @@ class RoomExamStore(
   private fun RosterEntryEntity.toDomain() = RosterEntry(
     studentId = studentId,
     displayName = displayName,
+    section = section,
     pinHashHex = pinHashHex,
     pinSaltHex = pinSaltHex,
     extraTimeMs = extraTimeMs,
@@ -607,6 +626,7 @@ class RoomExamStore(
   private fun RosterEntry.toEntity() = RosterEntryEntity(
     studentId = studentId,
     displayName = displayName,
+    section = section,
     pinHashHex = pinHashHex,
     pinSaltHex = pinSaltHex,
     extraTimeMs = extraTimeMs,

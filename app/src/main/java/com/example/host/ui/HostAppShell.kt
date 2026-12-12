@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Assessment
+import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.HealthAndSafety
 import androidx.compose.material3.Badge
@@ -34,11 +36,37 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.exammaker.engine.readiness.ReadinessSeverity
+import com.exammaker.engine.teacher.ConfigureExamRequest
+import com.exammaker.engine.teacher.MakeUpExamRequest
+import com.exammaker.engine.teacher.RegradeRequest
 
 enum class HostDestination {
   HOST,
+  DASHBOARD,
+  RESULTS,
   READINESS,
 }
+
+data class TeacherCallbacks(
+  val onRefreshTeacher: () -> Unit = {},
+  val onSelectSectionFilter: (String?) -> Unit = {},
+  val onConfigureExam: (ConfigureExamRequest) -> Unit = {},
+  val onStartExam: () -> Unit = {},
+  val onPauseExam: () -> Unit = {},
+  val onResumeExam: () -> Unit = {},
+  val onEndExam: () -> Unit = {},
+  val onImportRosterCsv: () -> Unit = {},
+  val onExtendStudentDeadline: (String, Int) -> Unit = { _, _ -> },
+  val onApproveReplacement: (String) -> Unit = {},
+  val onUnlockStudent: (String) -> Unit = {},
+  val onClearNotMe: (String) -> Unit = {},
+  val onResetStudentPin: (String, String) -> Unit = { _, _ -> },
+  val onRegradeQuestion: (RegradeRequest) -> Unit = {},
+  val onExportResultsCsv: () -> Unit = {},
+  val onCreateMakeUpExam: (MakeUpExamRequest) -> Unit = {},
+  val onDismissGeneratedPins: () -> Unit = {},
+  val onClearTeacherMessages: () -> Unit = {},
+)
 
 @Composable
 fun HostAppShell(
@@ -62,6 +90,7 @@ fun HostAppShell(
   onRestoreBackup: (String) -> Unit,
   onRefreshReadiness: () -> Unit,
   onOpenBatterySettings: () -> Unit,
+  teacherCallbacks: TeacherCallbacks = TeacherCallbacks(),
   initialDestination: HostDestination = HostDestination.HOST,
 ) {
   var currentDestination by rememberSaveable { mutableStateOf(initialDestination) }
@@ -73,6 +102,11 @@ fun HostAppShell(
   val readinessSeverity = state.readinessReport?.overallSeverity
   val showReadinessAlertDot = readinessSeverity == ReadinessSeverity.BLOCK ||
     readinessSeverity == ReadinessSeverity.WARN
+  val needsReviewCount = if (state.isTeacherUnlocked) {
+    state.dashboardSummary?.needsReviewCount ?: 0
+  } else {
+    0
+  }
 
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val useNavigationRail = maxWidth >= 600.dp
@@ -94,6 +128,31 @@ fun HostAppShell(
             },
             label = { Text(stringResource(R.string.nav_host)) },
             modifier = Modifier.testTag("nav_tab_host"),
+          )
+          NavigationRailItem(
+            selected = currentDestination == HostDestination.DASHBOARD,
+            onClick = {
+              currentDestination = HostDestination.DASHBOARD
+              if (state.isTeacherUnlocked) teacherCallbacks.onRefreshTeacher()
+            },
+            icon = { DashboardTabIcon(needsReviewCount = needsReviewCount) },
+            label = { Text(stringResource(R.string.nav_dashboard)) },
+            modifier = Modifier.testTag("nav_tab_dashboard"),
+          )
+          NavigationRailItem(
+            selected = currentDestination == HostDestination.RESULTS,
+            onClick = {
+              currentDestination = HostDestination.RESULTS
+              if (state.isTeacherUnlocked) teacherCallbacks.onRefreshTeacher()
+            },
+            icon = {
+              Icon(
+                imageVector = Icons.Outlined.Assessment,
+                contentDescription = stringResource(R.string.nav_results),
+              )
+            },
+            label = { Text(stringResource(R.string.nav_results)) },
+            modifier = Modifier.testTag("nav_tab_results"),
           )
           NavigationRailItem(
             selected = currentDestination == HostDestination.READINESS,
@@ -133,12 +192,14 @@ fun HostAppShell(
             onArmAutoBackupPassphrase = onArmAutoBackupPassphrase,
             onExportBackupNow = onExportBackupNow,
             onRestoreBackup = onRestoreBackup,
+            onNavigateToHost = { currentDestination = HostDestination.HOST },
             onOpenReadiness = {
               currentDestination = HostDestination.READINESS
               onRefreshReadiness()
             },
             onRefreshReadiness = onRefreshReadiness,
             onOpenBatterySettings = onOpenBatterySettings,
+            teacherCallbacks = teacherCallbacks,
             childWindowInsets = WindowInsets.safeDrawing,
           )
         }
@@ -162,6 +223,31 @@ fun HostAppShell(
               },
               label = { Text(stringResource(R.string.nav_host)) },
               modifier = Modifier.testTag("nav_tab_host"),
+            )
+            NavigationBarItem(
+              selected = currentDestination == HostDestination.DASHBOARD,
+              onClick = {
+                currentDestination = HostDestination.DASHBOARD
+                if (state.isTeacherUnlocked) teacherCallbacks.onRefreshTeacher()
+              },
+              icon = { DashboardTabIcon(needsReviewCount = needsReviewCount) },
+              label = { Text(stringResource(R.string.nav_dashboard)) },
+              modifier = Modifier.testTag("nav_tab_dashboard"),
+            )
+            NavigationBarItem(
+              selected = currentDestination == HostDestination.RESULTS,
+              onClick = {
+                currentDestination = HostDestination.RESULTS
+                if (state.isTeacherUnlocked) teacherCallbacks.onRefreshTeacher()
+              },
+              icon = {
+                Icon(
+                  imageVector = Icons.Outlined.Assessment,
+                  contentDescription = stringResource(R.string.nav_results),
+                )
+              },
+              label = { Text(stringResource(R.string.nav_results)) },
+              modifier = Modifier.testTag("nav_tab_results"),
             )
             NavigationBarItem(
               selected = currentDestination == HostDestination.READINESS,
@@ -206,17 +292,37 @@ fun HostAppShell(
             onArmAutoBackupPassphrase = onArmAutoBackupPassphrase,
             onExportBackupNow = onExportBackupNow,
             onRestoreBackup = onRestoreBackup,
+            onNavigateToHost = { currentDestination = HostDestination.HOST },
             onOpenReadiness = {
               currentDestination = HostDestination.READINESS
               onRefreshReadiness()
             },
             onRefreshReadiness = onRefreshReadiness,
             onOpenBatterySettings = onOpenBatterySettings,
+            teacherCallbacks = teacherCallbacks,
             childWindowInsets = WindowInsets.statusBars,
           )
         }
       }
     }
+  }
+}
+
+@Composable
+private fun DashboardTabIcon(needsReviewCount: Int) {
+  BadgedBox(
+    badge = {
+      if (needsReviewCount > 0) {
+        Badge(containerColor = MaterialTheme.colorScheme.error) {
+          Text(if (needsReviewCount > 99) "99+" else needsReviewCount.toString())
+        }
+      }
+    },
+  ) {
+    Icon(
+      imageVector = Icons.Outlined.Dashboard,
+      contentDescription = stringResource(R.string.nav_dashboard),
+    )
   }
 }
 
@@ -263,9 +369,11 @@ private fun ActiveDestinationContent(
   onArmAutoBackupPassphrase: (String) -> Unit,
   onExportBackupNow: (String) -> Unit,
   onRestoreBackup: (String) -> Unit,
+  onNavigateToHost: () -> Unit,
   onOpenReadiness: () -> Unit,
   onRefreshReadiness: () -> Unit,
   onOpenBatterySettings: () -> Unit,
+  teacherCallbacks: TeacherCallbacks,
   childWindowInsets: WindowInsets,
 ) {
   when (destination) {
@@ -289,6 +397,20 @@ private fun ActiveDestinationContent(
       onExportBackupNow = onExportBackupNow,
       onRestoreBackup = onRestoreBackup,
       onOpenReadiness = onOpenReadiness,
+      contentWindowInsets = childWindowInsets,
+    )
+
+    HostDestination.DASHBOARD -> TeacherDashboardScreen(
+      state = state,
+      callbacks = teacherCallbacks,
+      onNavigateToHost = onNavigateToHost,
+      contentWindowInsets = childWindowInsets,
+    )
+
+    HostDestination.RESULTS -> TeacherResultsScreen(
+      state = state,
+      callbacks = teacherCallbacks,
+      onNavigateToHost = onNavigateToHost,
       contentWindowInsets = childWindowInsets,
     )
 

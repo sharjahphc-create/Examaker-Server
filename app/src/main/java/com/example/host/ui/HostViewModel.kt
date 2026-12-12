@@ -16,6 +16,12 @@ import com.exammaker.engine.backup.RecoveryReport
 import com.exammaker.engine.crypto.Sha256
 import com.exammaker.engine.model.ExamStatus
 import com.exammaker.engine.readiness.HostReadinessReport
+import com.exammaker.engine.teacher.ConfigureExamRequest
+import com.exammaker.engine.teacher.ExamResultsReport
+import com.exammaker.engine.teacher.GeneratedStudentPin
+import com.exammaker.engine.teacher.LiveDashboardSummary
+import com.exammaker.engine.teacher.MakeUpExamRequest
+import com.exammaker.engine.teacher.RegradeRequest
 import java.net.URL
 import java.security.SecureRandom
 import java.security.cert.CertificateException
@@ -70,6 +76,21 @@ data class HostUiState(
   val readinessReport: HostReadinessReport? = null,
   val wakeLockHeld: Boolean = false,
   val wifiLockHeld: Boolean = false,
+  // Milestone S6 — Teacher Dashboard, Roster, Grading, Regrade & Make-Up
+  val dashboardSummary: LiveDashboardSummary? = null,
+  val resultsReport: ExamResultsReport? = null,
+  val selectedSectionFilter: String? = null,
+  val teacherActionMessage: String? = null,
+  val teacherErrorMessage: String? = null,
+  val lastGeneratedPins: List<GeneratedStudentPin> = emptyList(),
+  val isTeacherBusy: Boolean = false,
+)
+
+private data class HostBusyFlags(
+  val probing: Boolean = false,
+  val authenticating: Boolean = false,
+  val backupBusy: Boolean = false,
+  val teacherBusy: Boolean = false,
 )
 
 class HostViewModel(application: Application) : AndroidViewModel(application) {
@@ -79,6 +100,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   private val isProbingHello = MutableStateFlow(false)
   private val isAuthenticatingAdmin = MutableStateFlow(false)
   private val isBackupBusy = MutableStateFlow(false)
+  private val isTeacherBusy = MutableStateFlow(false)
   private var environmentObserverHandle: AutoCloseable? = null
 
   val uiState: StateFlow<HostUiState> = combine(
@@ -86,11 +108,11 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     nowTickMs,
     detectedLanIp,
     helloProbeResult,
-    combine(isProbingHello, isAuthenticatingAdmin, isBackupBusy) { probing, auth, backup ->
-      Triple(probing, auth, backup)
+    combine(isProbingHello, isAuthenticatingAdmin, isBackupBusy, isTeacherBusy) { probing, auth, backup, teacher ->
+      HostBusyFlags(probing = probing, authenticating = auth, backupBusy = backup, teacherBusy = teacher)
     },
   ) { snapshot, nowMs, fallbackIp, probe, flags ->
-    buildUiState(snapshot, nowMs, fallbackIp, probe, flags.first, flags.second, flags.third)
+    buildUiState(snapshot, nowMs, fallbackIp, probe, flags)
   }.stateIn(
     scope = viewModelScope,
     started = SharingStarted.WhileSubscribed(5_000L),
@@ -99,9 +121,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       nowMs = System.currentTimeMillis(),
       fallbackIp = detectedLanIp.value,
       probe = null,
-      probing = false,
-      authenticating = false,
-      backupBusy = false,
+      flags = HostBusyFlags(),
     ),
   )
 
@@ -122,6 +142,11 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
         if (tickCount % 5 == 0) {
           withContext(Dispatchers.IO) {
             HostController.refreshReadiness(getApplication())
+          }
+        }
+        if (tickCount % 3 == 0 && HostController.status.value.isTeacherUnlocked) {
+          withContext(Dispatchers.IO) {
+            HostController.refreshTeacherState(getApplication())
           }
         }
         tickCount++
@@ -245,6 +270,95 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  // --- Milestone S6 Teacher Actions ---
+
+  fun refreshTeacherState() {
+    viewModelScope.launch(Dispatchers.IO) {
+      HostController.refreshTeacherState(getApplication())
+    }
+  }
+
+  fun selectSectionFilter(section: String?) {
+    viewModelScope.launch(Dispatchers.IO) {
+      HostController.selectSectionFilter(getApplication(), section)
+    }
+  }
+
+  fun configureExam(request: ConfigureExamRequest) {
+    runTeacherTask { HostController.configureExam(getApplication(), request) }
+  }
+
+  fun startExam() {
+    runTeacherTask { HostController.startExam(getApplication()) }
+  }
+
+  fun pauseExam() {
+    runTeacherTask { HostController.pauseExam(getApplication()) }
+  }
+
+  fun resumeExam() {
+    runTeacherTask { HostController.resumeExam(getApplication()) }
+  }
+
+  fun endExam() {
+    runTeacherTask { HostController.endExam(getApplication()) }
+  }
+
+  fun onRosterCsvSelected(uri: Uri, defaultSection: String = "") {
+    runTeacherTask { HostController.importRosterCsvFromUri(getApplication(), uri, defaultSection) }
+  }
+
+  fun extendStudentDeadline(studentId: String, minutes: Int) {
+    runTeacherTask { HostController.extendStudentDeadline(getApplication(), studentId, minutes) }
+  }
+
+  fun approveSessionReplacement(studentId: String) {
+    runTeacherTask { HostController.approveSessionReplacement(getApplication(), studentId) }
+  }
+
+  fun unlockStudentAccount(studentId: String) {
+    runTeacherTask { HostController.unlockStudentAccount(getApplication(), studentId) }
+  }
+
+  fun clearNotMeLock(studentId: String) {
+    runTeacherTask { HostController.clearNotMeLock(getApplication(), studentId) }
+  }
+
+  fun resetStudentPin(studentId: String, newPin: String) {
+    runTeacherTask { HostController.resetStudentPin(getApplication(), studentId, newPin) }
+  }
+
+  fun regradeQuestion(request: RegradeRequest) {
+    runTeacherTask { HostController.regradeQuestion(getApplication(), request) }
+  }
+
+  fun onExportResultsCsvSelected(uri: Uri) {
+    val section = uiState.value.selectedSectionFilter
+    runTeacherTask { HostController.exportResultsCsvToUri(getApplication(), uri, section) }
+  }
+
+  fun createMakeUpExam(request: MakeUpExamRequest) {
+    runTeacherTask { HostController.createMakeUpExam(getApplication(), request) }
+  }
+
+  fun dismissGeneratedPins() {
+    HostController.dismissGeneratedPins()
+  }
+
+  fun clearTeacherMessages() {
+    HostController.clearTeacherMessages()
+  }
+
+  private fun runTeacherTask(block: () -> Unit) {
+    viewModelScope.launch {
+      isTeacherBusy.value = true
+      withContext(Dispatchers.IO) {
+        block()
+      }
+      isTeacherBusy.value = false
+    }
+  }
+
   fun probeLocalHello() {
     val current = uiState.value
     if (current.runtimeState != HostRuntimeState.RUNNING) return
@@ -296,9 +410,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     nowMs: Long,
     fallbackIp: String?,
     probe: String?,
-    probing: Boolean,
-    authenticating: Boolean,
-    backupBusy: Boolean,
+    flags: HostBusyFlags,
   ): HostUiState {
     val uptimeMs = if (snapshot.state == HostRuntimeState.RUNNING && snapshot.startedAtMs != null) {
       (nowMs - snapshot.startedAtMs).coerceAtLeast(0L)
@@ -316,7 +428,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       isDebugBuild = snapshot.isDebugBuild,
       errorMessage = snapshot.errorMessage,
       helloProbeResult = probe,
-      isProbingHello = probing,
+      isProbingHello = flags.probing,
       tlsFingerprintHex = snapshot.tlsFingerprintHex,
       receiptPublicKeyBase64Url = snapshot.receiptPublicKeyBase64Url,
       pairingJoinCode = snapshot.pairingJoinCode,
@@ -325,7 +437,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       isAdminPasswordConfigured = snapshot.isAdminPasswordConfigured,
       isTeacherUnlocked = snapshot.isTeacherUnlocked,
       adminAuthError = snapshot.adminAuthError,
-      isAuthenticatingAdmin = authenticating,
+      isAuthenticatingAdmin = flags.authenticating,
       persistenceReady = snapshot.persistenceReady,
       databaseSchemaVersion = snapshot.databaseSchemaVersion,
       recoveryReport = snapshot.recoveryReport,
@@ -334,11 +446,18 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       lastBackupMessage = snapshot.lastBackupMessage,
       backupErrorMessage = snapshot.backupErrorMessage,
       recentBackups = snapshot.recentBackups,
-      isBackupBusy = backupBusy,
+      isBackupBusy = flags.backupBusy,
       examStatus = snapshot.examStatus,
       readinessReport = snapshot.readinessReport,
       wakeLockHeld = snapshot.wakeLockHeld,
       wifiLockHeld = snapshot.wifiLockHeld,
+      dashboardSummary = snapshot.dashboardSummary,
+      resultsReport = snapshot.resultsReport,
+      selectedSectionFilter = snapshot.selectedSectionFilter,
+      teacherActionMessage = snapshot.teacherActionMessage,
+      teacherErrorMessage = snapshot.teacherErrorMessage,
+      lastGeneratedPins = snapshot.lastGeneratedPins,
+      isTeacherBusy = flags.teacherBusy,
     )
   }
 

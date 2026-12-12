@@ -51,6 +51,14 @@ import com.exammaker.engine.model.ExamStatus
 import com.exammaker.engine.policy.TlsCertificateProvider
 import com.exammaker.engine.readiness.HostReadinessReport
 import com.exammaker.engine.readiness.ReadinessSeverity
+import com.exammaker.engine.teacher.ConfigureExamRequest
+import com.exammaker.engine.teacher.ExamResultsReport
+import com.exammaker.engine.teacher.GeneratedStudentPin
+import com.exammaker.engine.teacher.LiveDashboardSummary
+import com.exammaker.engine.teacher.MakeUpExamRequest
+import com.exammaker.engine.teacher.RegradeRequest
+import com.exammaker.engine.teacher.RosterCsvImportRequest
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -116,6 +124,13 @@ data class ServerStatusSnapshot(
   val readinessReport: HostReadinessReport? = null,
   val wakeLockHeld: Boolean = false,
   val wifiLockHeld: Boolean = false,
+  // Milestone S6 — Teacher Dashboard, Roster, Grading, Regrade & Make-Up
+  val dashboardSummary: LiveDashboardSummary? = null,
+  val resultsReport: ExamResultsReport? = null,
+  val selectedSectionFilter: String? = null,
+  val teacherActionMessage: String? = null,
+  val teacherErrorMessage: String? = null,
+  val lastGeneratedPins: List<GeneratedStudentPin> = emptyList(),
 )
 
 /**
@@ -538,6 +553,7 @@ object HostController {
           recentBackups = store.listRecentBackupHistory().map { it.toSummary() },
         ),
       )
+      refreshTeacherSnapshotsInternal()
     }.onFailure { err ->
       _status.value = _status.value.copy(
         backupErrorMessage = err.message ?: "Backup restore failed.",
@@ -557,6 +573,7 @@ object HostController {
         isTeacherUnlocked = true,
         adminAuthError = null,
       )
+      refreshTeacherSnapshotsInternal()
       true
     } catch (e: EngineException) {
       _status.value = _status.value.copy(adminAuthError = formatAdminAuthError(e))
@@ -575,6 +592,7 @@ object HostController {
         isTeacherUnlocked = true,
         adminAuthError = null,
       )
+      refreshTeacherSnapshotsInternal()
       true
     } catch (e: EngineException) {
       _status.value = _status.value.copy(adminAuthError = formatAdminAuthError(e))
@@ -593,6 +611,11 @@ object HostController {
       isTeacherUnlocked = false,
       hasAutoBackupPassphrase = false,
       adminAuthError = null,
+      dashboardSummary = null,
+      resultsReport = null,
+      lastGeneratedPins = emptyList(),
+      teacherActionMessage = null,
+      teacherErrorMessage = null,
     )
   }
 
@@ -601,6 +624,222 @@ object HostController {
       _status.value = _status.value.copy(adminAuthError = null)
     }
   }
+
+  // -------------------------------------------------------------------------
+  // Milestone S6 — Teacher Dashboard, Roster, Grading, Regrade & Make-Up
+  // -------------------------------------------------------------------------
+
+  private fun refreshTeacherSnapshotsInternal(
+    sectionFilter: String? = _status.value.selectedSectionFilter,
+    actionMessage: String? = _status.value.teacherActionMessage,
+    errorMessage: String? = null,
+    generatedPins: List<GeneratedStudentPin> = _status.value.lastGeneratedPins,
+  ) {
+    val token = activeAdminToken ?: return
+    val eng = engineInstance ?: return
+    val normalizedSection = sectionFilter?.trim()?.takeIf { it.isNotEmpty() }
+    val dashboard = runCatching { eng.getLiveDashboard(token, normalizedSection) }.getOrNull()
+    val results = runCatching { eng.getResultsReport(token, normalizedSection) }.getOrNull()
+    val current = _status.value
+    val nextJoinCode = dashboard?.joinCode ?: current.pairingJoinCode
+    val nextExamStatus = dashboard?.examStatus ?: current.examStatus
+    _status.value = rebuildDerivedPairing(
+      current.copy(
+        pairingJoinCode = nextJoinCode,
+        examStatus = nextExamStatus,
+        dashboardSummary = dashboard,
+        resultsReport = results,
+        selectedSectionFilter = normalizedSection,
+        teacherActionMessage = actionMessage,
+        teacherErrorMessage = errorMessage,
+        lastGeneratedPins = generatedPins,
+      ),
+    )
+  }
+
+  fun refreshTeacherState(context: Context, sectionFilter: String? = _status.value.selectedSectionFilter) {
+    initialize(context)
+    if (activeAdminToken == null) return
+    refreshTeacherSnapshotsInternal(sectionFilter = sectionFilter)
+  }
+
+  fun selectSectionFilter(context: Context, sectionFilter: String?) {
+    initialize(context)
+    val normalized = sectionFilter?.trim()?.takeIf { it.isNotEmpty() }
+    if (activeAdminToken == null) {
+      _status.value = _status.value.copy(selectedSectionFilter = normalized)
+      return
+    }
+    refreshTeacherSnapshotsInternal(sectionFilter = normalized)
+  }
+
+  fun configureExam(context: Context, request: ConfigureExamRequest): Boolean =
+    runTeacherAction(context) { eng, token ->
+      val summary = eng.configureExam(token, request)
+      val modeLabel = if (summary.isPracticeMode) "Practice Mode" else "Exam"
+      refreshTeacherSnapshotsInternal(
+        actionMessage = "$modeLabel configured: ${summary.examTitle ?: request.title} (code ${summary.joinCode ?: request.joinCode}).",
+      )
+    }
+
+  fun startExam(context: Context): Boolean =
+    runTeacherAction(context) { eng, token ->
+      eng.startExam(token)
+      refreshTeacherSnapshotsInternal(actionMessage = "Exam started.")
+    }
+
+  fun pauseExam(context: Context): Boolean =
+    runTeacherAction(context) { eng, token ->
+      eng.pauseExam(token)
+      refreshTeacherSnapshotsInternal(actionMessage = "Exam paused.")
+    }
+
+  fun resumeExam(context: Context): Boolean =
+    runTeacherAction(context) { eng, token ->
+      eng.resumeExam(token)
+      refreshTeacherSnapshotsInternal(actionMessage = "Exam resumed.")
+    }
+
+  fun endExam(context: Context): Boolean =
+    runTeacherAction(context) { eng, token ->
+      eng.endExam(token)
+      refreshTeacherSnapshotsInternal(actionMessage = "Exam ended and unsubmitted confirmed sessions finalized.")
+    }
+
+  fun importRosterCsvFromUri(context: Context, uri: Uri, defaultSection: String = ""): Boolean =
+    runTeacherAction(context) { eng, token ->
+      val csvBytes = readBoundedUriBytes(context, uri, MAX_ROSTER_CSV_BYTES)
+      val csvText = csvBytes.toString(Charsets.UTF_8)
+      val result = eng.importRosterCsv(
+        adminToken = token,
+        request = RosterCsvImportRequest(csvText = csvText, defaultSection = defaultSection),
+      )
+      val warnSuffix = if (result.skippedCount > 0) " (${result.skippedCount} skipped)" else ""
+      refreshTeacherSnapshotsInternal(
+        actionMessage = "Roster imported: ${result.importedCount} added, ${result.updatedCount} updated$warnSuffix.",
+        generatedPins = result.generatedPins,
+      )
+    }
+
+  fun extendStudentDeadline(context: Context, studentId: String, additionalMinutes: Int): Boolean =
+    runTeacherAction(context) { eng, token ->
+      require(additionalMinutes in 1..180) { "Extension must be between 1 and 180 minutes." }
+      eng.extendStudentDeadline(token, studentId, additionalMinutes * 60_000L)
+      refreshTeacherSnapshotsInternal(actionMessage = "Extended $studentId by +$additionalMinutes min.")
+    }
+
+  fun approveSessionReplacement(context: Context, studentId: String): Boolean =
+    runTeacherAction(context) { eng, token ->
+      eng.approveSessionReplacement(token, studentId)
+      refreshTeacherSnapshotsInternal(actionMessage = "Approved replacement login for $studentId.")
+    }
+
+  fun unlockStudentAccount(context: Context, studentId: String): Boolean =
+    runTeacherAction(context) { eng, token ->
+      eng.unlockStudentAccount(token, studentId)
+      refreshTeacherSnapshotsInternal(actionMessage = "Unlocked account for $studentId.")
+    }
+
+  fun clearNotMeLock(context: Context, studentId: String): Boolean =
+    runTeacherAction(context) { eng, token ->
+      eng.clearNotMeLock(token, studentId)
+      refreshTeacherSnapshotsInternal(actionMessage = "Cleared Not Me lock for $studentId.")
+    }
+
+  fun resetStudentPin(context: Context, studentId: String, newPin: String): Boolean =
+    runTeacherAction(context) { eng, token ->
+      eng.resetStudentPin(token, studentId, newPin)
+      refreshTeacherSnapshotsInternal(
+        actionMessage = "Reset PIN and revoked active sessions for $studentId.",
+      )
+    }
+
+  fun regradeQuestion(context: Context, request: RegradeRequest): Boolean =
+    runTeacherAction(context) { eng, token ->
+      val report = eng.regradeQuestion(token, request)
+      refreshTeacherSnapshotsInternal(
+        actionMessage = "Regrade v${report.regradeVersion} applied to ${request.questionId} (${request.action.name}).",
+      )
+    }
+
+  fun exportResultsCsvToUri(context: Context, uri: Uri, sectionFilter: String? = _status.value.selectedSectionFilter): Boolean =
+    runTeacherAction(context) { eng, token ->
+      val csv = eng.exportResultsCsv(token, sectionFilter)
+      val out = context.applicationContext.contentResolver.openOutputStream(uri, "wt")
+        ?: throw IllegalStateException("Could not open export destination for writing.")
+      out.use { stream ->
+        stream.write(csv.toByteArray(Charsets.UTF_8))
+        stream.flush()
+      }
+      refreshTeacherSnapshotsInternal(actionMessage = "Results CSV exported (${csv.length} chars, formula-safe).")
+    }
+
+  fun createMakeUpExam(context: Context, request: MakeUpExamRequest): Boolean =
+    runTeacherAction(context) { eng, token ->
+      val result = eng.createMakeUpExam(token, request)
+      refreshTeacherSnapshotsInternal(
+        sectionFilter = null,
+        actionMessage = "Make-up exam ready: ${result.title} (${result.studentCount} students, code ${result.joinCode}).",
+        generatedPins = result.generatedPins,
+      )
+    }
+
+  fun dismissGeneratedPins() {
+    _status.value = _status.value.copy(lastGeneratedPins = emptyList())
+  }
+
+  fun clearTeacherMessages() {
+    _status.value = _status.value.copy(teacherActionMessage = null, teacherErrorMessage = null)
+  }
+
+  private fun runTeacherAction(
+    context: Context,
+    action: (ExamEngine, String) -> Unit,
+  ): Boolean {
+    initialize(context)
+    val token = activeAdminToken
+    val eng = engineInstance
+    if (token == null || eng == null) {
+      _status.value = _status.value.copy(
+        teacherErrorMessage = "Unlock teacher controls before running teacher actions.",
+      )
+      return false
+    }
+    return try {
+      action(eng, token)
+      true
+    } catch (e: EngineException) {
+      _status.value = _status.value.copy(teacherErrorMessage = e.error.message)
+      false
+    } catch (e: Exception) {
+      _status.value = _status.value.copy(
+        teacherErrorMessage = e.message ?: "Teacher action failed.",
+      )
+      false
+    }
+  }
+
+  private fun readBoundedUriBytes(context: Context, uri: Uri, maxBytes: Int): ByteArray {
+    val input = context.applicationContext.contentResolver.openInputStream(uri)
+      ?: throw IllegalStateException("Could not open selected CSV file.")
+    return input.use { stream ->
+      val buffer = ByteArray(4096)
+      val out = ByteArrayOutputStream()
+      var total = 0
+      while (true) {
+        val read = stream.read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > maxBytes) {
+          throw IllegalArgumentException("CSV file exceeds maximum size of ${maxBytes / 1024} KB.")
+        }
+        out.write(buffer, 0, read)
+      }
+      out.toByteArray()
+    }
+  }
+
+  private const val MAX_ROSTER_CSV_BYTES = 256 * 1024
 
   fun updatePairingJoinCode(code: String) {
     val normalized = code.trim().uppercase().filter { it.isLetterOrDigit() }.take(12)

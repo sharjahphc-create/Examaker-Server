@@ -44,6 +44,13 @@ import com.exammaker.engine.model.SubmissionResult
 import com.exammaker.engine.model.SubmissionState
 import com.exammaker.engine.persistence.InMemoryExamStore
 import com.exammaker.engine.policy.MutableTestClock
+import com.exammaker.engine.teacher.ExamControlResponse
+import com.exammaker.engine.teacher.ExamResultsReport
+import com.exammaker.engine.teacher.LiveDashboardSummary
+import com.exammaker.engine.teacher.MakeUpExamResult
+import com.exammaker.engine.teacher.RosterCsvImportResult
+import com.exammaker.engine.teacher.StudentActionResponse
+import com.exammaker.engine.teacher.TeacherLoginResponse
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
@@ -787,5 +794,217 @@ class ExamMakerKtorRoutesTest {
     assertEquals(fp, payload.fingerprintHex)
     assertEquals(receiptPk, payload.receiptPublicKey)
     assertEquals(VerificationCode.compute("K7M2QX", fp), VerificationCode.compute(payload.code, payload.fingerprintHex))
+  }
+
+  // -------------------------------------------------------------------------
+  // S6 — Dedicated Teacher API (/v1/teacher/*) & Strict Token Separation Tests
+  // -------------------------------------------------------------------------
+
+  @Test
+  fun `S6 teacher routes support full workflow, reject query tokens and student tokens with 403 FORBIDDEN, and log no secrets`() = testApplication {
+    val logs = mutableListOf<String>()
+    val store = InMemoryExamStore()
+    val clock = MutableTestClock(1_765_526_000_000L)
+    val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = 1_000)
+    val keyProvider = InMemoryReceiptKeyProvider(ByteArray(32) { (it + 5).toByte() })
+    val engine = ExamEngine(
+      txRunner = store,
+      examRepository = store,
+      rosterRepository = store,
+      sessionRepository = store,
+      answerRepository = store,
+      submissionRepository = store,
+      auditRepository = store,
+      teacherAlertRepository = store,
+      lifecycleEventRepository = store,
+      adminCredentialRepository = store,
+      pinHasher = pinHasher,
+      receiptKeyProvider = keyProvider,
+      clock = clock,
+    )
+    engine.setupAdminPassword("TeacherSecret#2026")
+
+    application {
+      configureExamMakerRoutes(engine) { logs.add(it) }
+    }
+
+    // 1. POST /v1/teacher/login
+    val loginResp = client.post("/v1/teacher/login") {
+      contentType(ContentType.Application.Json)
+      setBody("""{"password":"TeacherSecret#2026"}""")
+    }
+    assertEquals(HttpStatusCode.OK, loginResp.status)
+    val teacherLogin = CanonicalJson.wireJson.decodeFromString(
+      TeacherLoginResponse.serializer(),
+      loginResp.bodyAsText(),
+    )
+    val teacherBearer = "Bearer ${teacherLogin.adminToken}"
+
+    // Query-string token on teacher route MUST be rejected (401)
+    val queryReject = client.get("/v1/teacher/dashboard?token=${teacherLogin.adminToken}")
+    assertEquals(HttpStatusCode.Unauthorized, queryReject.status)
+
+    // 2. POST /v1/teacher/exam/configure (Practice Mode)
+    val cfgResp = client.post("/v1/teacher/exam/configure") {
+      header(HttpHeaders.Authorization, teacherBearer)
+      contentType(ContentType.Application.Json)
+      setBody("""{"title":"Physics Quiz","joinCode":"PHY101","sectionName":"Sec-A","isPracticeMode":true,"durationMinutes":30}""")
+    }
+    assertEquals(HttpStatusCode.OK, cfgResp.status)
+    val cfgDash = CanonicalJson.wireJson.decodeFromString(
+      LiveDashboardSummary.serializer(),
+      cfgResp.bodyAsText(),
+    )
+    assertTrue(cfgDash.isPracticeMode)
+    assertEquals("PHY101", cfgDash.joinCode)
+
+    // 3. POST /v1/teacher/roster/import
+    val csvJson = """{"csvText":"student_id,display_name,section,pin\nS1,=EvilName,Sec-A,1234\nS2,Absent Student,Sec-A,5678\n","defaultSection":"Sec-A"}"""
+    val importResp = client.post("/v1/teacher/roster/import") {
+      header(HttpHeaders.Authorization, teacherBearer)
+      contentType(ContentType.Application.Json)
+      setBody(csvJson)
+    }
+    assertEquals(HttpStatusCode.OK, importResp.status)
+    val importRes = CanonicalJson.wireJson.decodeFromString(
+      RosterCsvImportResult.serializer(),
+      importResp.bodyAsText(),
+    )
+    assertEquals(2, importRes.importedCount)
+
+    // 4. Start exam & log in student S1
+    val startResp = client.post("/v1/teacher/exam/start") {
+      header(HttpHeaders.Authorization, teacherBearer)
+    }
+    assertEquals(HttpStatusCode.OK, startResp.status)
+    assertEquals(
+      ExamStatus.ACTIVE,
+      CanonicalJson.wireJson.decodeFromString(ExamControlResponse.serializer(), startResp.bodyAsText()).status,
+    )
+
+    val studentLoginResp = client.post("/v1/login") {
+      contentType(ContentType.Application.Json)
+      setBody("""{"joinCode":"PHY101","studentId":"S1","pin":"1234","clientApiVersion":1}""")
+    }
+    assertEquals(HttpStatusCode.OK, studentLoginResp.status)
+    val studentLogin = CanonicalJson.wireJson.decodeFromString(
+      LoginResponse.serializer(),
+      studentLoginResp.bodyAsText(),
+    )
+    val studentBearer = "Bearer ${studentLogin.sessionToken}"
+
+    // 5. Student token MUST receive 403 FORBIDDEN on every teacher route
+    listOf(
+      client.get("/v1/teacher/dashboard") { header(HttpHeaders.Authorization, studentBearer) },
+      client.get("/v1/teacher/results") { header(HttpHeaders.Authorization, studentBearer) },
+      client.get("/v1/teacher/results/export") { header(HttpHeaders.Authorization, studentBearer) },
+      client.post("/v1/teacher/exam/pause") { header(HttpHeaders.Authorization, studentBearer) },
+    ).forEach { resp ->
+      assertEquals(HttpStatusCode.Forbidden, resp.status)
+      assertEquals(
+        ErrorCode.FORBIDDEN,
+        CanonicalJson.wireJson.decodeFromString(ErrorResponse.serializer(), resp.bodyAsText()).code,
+      )
+    }
+
+    // Teacher token MUST receive 403 FORBIDDEN on student route
+    val teacherOnStudent = client.get("/v1/exam") {
+      header(HttpHeaders.Authorization, teacherBearer)
+    }
+    assertEquals(HttpStatusCode.Forbidden, teacherOnStudent.status)
+
+    // 6. Student confirms, submits, and teacher extends / ends / regrades / exports CSV / creates make-up
+    assertEquals(
+      HttpStatusCode.OK,
+      client.post("/v1/session/confirm") { header(HttpHeaders.Authorization, studentBearer) }.status,
+    )
+    assertEquals(
+      HttpStatusCode.OK,
+      client.post("/v1/answers") {
+        header(HttpHeaders.Authorization, studentBearer)
+        contentType(ContentType.Application.Json)
+        setBody("""{"events":[{"eventId":"s6-e1","examId":"${studentLogin.exam.examId}","sessionId":"${studentLogin.sessionId}","questionId":"q1","sequenceNumber":1,"clientTimestampMs":1000,"schemaVersion":1,"payload":{"type":"SINGLE_CHOICE","selected":"b"}}]}""")
+      }.status,
+    )
+    assertEquals(
+      HttpStatusCode.OK,
+      client.post("/v1/submission") {
+        header(HttpHeaders.Authorization, studentBearer)
+        contentType(ContentType.Application.Json)
+        setBody("""{"sessionId":"${studentLogin.sessionId}","idempotencyKey":"s6-sub-1"}""")
+      }.status,
+    )
+
+    // Extend student deadline (+5m) & invalid extension (0m -> 422)
+    val extOk = client.post("/v1/teacher/students/S1/extend") {
+      header(HttpHeaders.Authorization, teacherBearer)
+      contentType(ContentType.Application.Json)
+      setBody("""{"additionalMinutes":5}""")
+    }
+    assertEquals(HttpStatusCode.OK, extOk.status)
+    assertEquals(
+      "S1",
+      CanonicalJson.wireJson.decodeFromString(StudentActionResponse.serializer(), extOk.bodyAsText()).studentId,
+    )
+    val extBad = client.post("/v1/teacher/students/S1/extend") {
+      header(HttpHeaders.Authorization, teacherBearer)
+      contentType(ContentType.Application.Json)
+      setBody("""{"additionalMinutes":0}""")
+    }
+    assertEquals(HttpStatusCode.UnprocessableEntity, extBad.status)
+
+    // End exam, fetch results, regrade q1, export formula-safe CSV
+    assertEquals(
+      HttpStatusCode.OK,
+      client.post("/v1/teacher/exam/end") { header(HttpHeaders.Authorization, teacherBearer) }.status,
+    )
+    val regradeResp = client.post("/v1/teacher/regrade") {
+      header(HttpHeaders.Authorization, teacherBearer)
+      contentType(ContentType.Application.Json)
+      setBody("""{"questionId":"q1","action":"VOID_QUESTION","reason":"Practice question voided"}""")
+    }
+    assertEquals(HttpStatusCode.OK, regradeResp.status)
+    val regraded = CanonicalJson.wireJson.decodeFromString(
+      ExamResultsReport.serializer(),
+      regradeResp.bodyAsText(),
+    )
+    assertEquals(1, regraded.regradeVersion)
+    assertTrue(regraded.questionAnalysis.first { it.questionId == "q1" }.voided)
+
+    val exportResp = client.get("/v1/teacher/results/export") {
+      header(HttpHeaders.Authorization, teacherBearer)
+    }
+    assertEquals(HttpStatusCode.OK, exportResp.status)
+    val csvOut = exportResp.bodyAsText()
+    assertTrue(csvOut.contains("'=EvilName"))
+    assertFalse(csvOut.contains("1234"))
+    assertFalse(csvOut.contains("TeacherSecret#2026"))
+    assertFalse(csvOut.contains(teacherLogin.adminToken))
+
+    // Create Make-Up exam for absent student S2
+    val makeupResp = client.post("/v1/teacher/makeup") {
+      header(HttpHeaders.Authorization, teacherBearer)
+      contentType(ContentType.Application.Json)
+      setBody("""{"newTitle":"Physics Make-Up","newJoinCode":"PHY202","sectionName":"Make-Up","durationMinutes":30}""")
+    }
+    assertEquals(HttpStatusCode.OK, makeupResp.status)
+    val makeup = CanonicalJson.wireJson.decodeFromString(
+      MakeUpExamResult.serializer(),
+      makeupResp.bodyAsText(),
+    )
+    assertEquals(1, makeup.studentCount)
+    assertEquals("S2", makeup.generatedPins.single().studentId)
+
+    // Logout teacher token
+    assertEquals(
+      HttpStatusCode.NoContent,
+      client.post("/v1/teacher/logout") { header(HttpHeaders.Authorization, teacherBearer) }.status,
+    )
+
+    // Logs must never contain passwords, PINs, or tokens
+    val joinedLogs = logs.joinToString("\n")
+    assertFalse(joinedLogs.contains("TeacherSecret#2026"))
+    assertFalse(joinedLogs.contains(teacherLogin.adminToken))
+    assertFalse(joinedLogs.contains(studentLogin.sessionToken))
   }
 }

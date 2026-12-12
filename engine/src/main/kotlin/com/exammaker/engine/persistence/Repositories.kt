@@ -24,6 +24,7 @@ interface ExamRepository {
   fun saveExamDefinition(exam: ExamDefinition)
   fun getRuntimeState(): ExamRuntimeState
   fun saveRuntimeState(state: ExamRuntimeState)
+  fun resetForMakeUpExam(newExam: ExamDefinition, newRoster: List<RosterEntry>)
 }
 
 interface RosterRepository {

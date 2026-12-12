@@ -71,6 +71,20 @@ import com.exammaker.engine.policy.LateAnswerPolicy
 import com.exammaker.engine.policy.RejectAfterDeadlinePolicy
 import com.exammaker.engine.policy.SlidingWindowRateLimiter
 import com.exammaker.engine.policy.SystemClock
+import com.exammaker.engine.teacher.ConfigureExamRequest
+import com.exammaker.engine.teacher.ExamGradingEngine
+import com.exammaker.engine.teacher.ExamResultsReport
+import com.exammaker.engine.teacher.GeneratedStudentPin
+import com.exammaker.engine.teacher.LiveDashboardSummary
+import com.exammaker.engine.teacher.MakeUpExamRequest
+import com.exammaker.engine.teacher.MakeUpExamResult
+import com.exammaker.engine.teacher.RegradeRequest
+import com.exammaker.engine.teacher.ResultsCsvExporter
+import com.exammaker.engine.teacher.RosterCsvImportRequest
+import com.exammaker.engine.teacher.RosterCsvImportResult
+import com.exammaker.engine.teacher.RosterCsvParser
+import com.exammaker.engine.teacher.TeacherDashboardBuilder
+import com.exammaker.engine.teacher.TeacherSampleExamFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
@@ -1432,6 +1446,450 @@ class ExamEngine(
       .filter { now - it.lastHeartbeatAtMs > config.heartbeatDisconnectThresholdMs }
       .map { it.studentId }
       .distinct()
+  }
+
+  // -------------------------------------------------------------------------
+  // Milestone S6 — Teacher Features (all strictly gated by authenticateAdmin)
+  // -------------------------------------------------------------------------
+
+  fun configureExam(adminToken: String?, request: ConfigureExamRequest): LiveDashboardSummary {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    val cleanTitle = request.title.trim()
+    val cleanJoinCode = request.joinCode.trim().uppercase().filter { it.isLetterOrDigit() }
+    val cleanSection = request.sectionName?.trim()?.take(64)?.takeIf { it.isNotEmpty() }
+
+    if (cleanTitle.length !in 2..120) {
+      throw validationFailedException("Exam title must be between 2 and 120 characters.")
+    }
+    if (cleanJoinCode.length !in 4..16) {
+      throw validationFailedException("Join code must be 4-16 alphanumeric characters.")
+    }
+    if (request.durationMinutes !in 1..480) {
+      throw validationFailedException("Exam duration must be between 1 and 480 minutes.")
+    }
+
+    txRunner.runInTransaction {
+      val runtime = examRepository.getRuntimeState()
+      if (runtime.status != ExamStatus.NOT_STARTED) {
+        throw EngineException(
+          httpStatus = 409,
+          error = ErrorResponse(
+            ErrorCode.VALIDATION_FAILED,
+            "Exam settings can only be changed while status is NOT_STARTED.",
+            retryable = false,
+          ),
+        )
+      }
+      val existing = examRepository.getExamDefinition()
+      val updated = if (existing != null) {
+        existing.copy(
+          title = cleanTitle,
+          joinCode = cleanJoinCode,
+          sectionName = cleanSection,
+          isPracticeMode = request.isPracticeMode,
+          defaultDurationMs = request.durationMinutes * 60_000L,
+          shuffleQuestions = request.shuffleQuestions,
+          shuffleOptions = request.shuffleOptions,
+        )
+      } else {
+        val examId = if (request.isPracticeMode) {
+          "practice_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        } else {
+          "exam_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+        }
+        TeacherSampleExamFactory.createTemplate(
+          examId = examId,
+          title = cleanTitle,
+          joinCode = cleanJoinCode,
+          sectionName = cleanSection,
+          isPracticeMode = request.isPracticeMode,
+          durationMinutes = request.durationMinutes,
+          shuffleQuestions = request.shuffleQuestions,
+          shuffleOptions = request.shuffleOptions,
+        )
+      }
+      examRepository.saveExamDefinition(updated)
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "EXAM_CONFIGURED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Configured exam ${updated.examId} (practice=${updated.isPracticeMode}, section=${updated.sectionName ?: "ALL"}, durationMin=${request.durationMinutes}).",
+      )
+    }
+    return getLiveDashboard(adminToken)
+  }
+
+  fun importRosterCsv(adminToken: String?, request: RosterCsvImportRequest): RosterCsvImportResult {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    val parsed = RosterCsvParser.parse(request.csvText, request.defaultSection)
+    if (parsed.rows.isEmpty() && parsed.errors.isNotEmpty()) {
+      throw validationFailedException(parsed.errors.first())
+    }
+
+    val generatedPins = mutableListOf<GeneratedStudentPin>()
+    var importedCount = 0
+    var updatedCount = 0
+
+    // Hash PINs outside or inside transaction — pre-hash before locking write queue so DB lock stays brief.
+    val prepared = parsed.rows.map { row ->
+      val pinToUse = row.pin ?: generateRandomNumericPin(6)
+      val saltHex = pinHasher.newSaltHex()
+      val hashHex = pinHasher.hashPin(pinToUse, saltHex)
+      if (row.pin == null) {
+        generatedPins.add(
+          GeneratedStudentPin(
+            studentId = row.studentId,
+            displayName = row.displayName,
+            section = row.section,
+            pin = pinToUse,
+          ),
+        )
+      }
+      Triple(row, saltHex, hashHex)
+    }
+
+    txRunner.runInTransaction {
+      for ((row, saltHex, hashHex) in prepared) {
+        val existing = rosterRepository.findByStudentId(row.studentId)
+        if (existing == null) {
+          rosterRepository.upsert(
+            RosterEntry(
+              studentId = row.studentId,
+              displayName = row.displayName,
+              pinHashHex = hashHex,
+              pinSaltHex = saltHex,
+              section = row.section,
+            ),
+          )
+          importedCount++
+        } else {
+          rosterRepository.upsert(
+            existing.copy(
+              displayName = row.displayName,
+              section = row.section,
+              pinHashHex = hashHex,
+              pinSaltHex = saltHex,
+              lockedByNotMe = false,
+              failedLoginAttempts = 0,
+              lockoutUntilMs = null,
+            ),
+          )
+          updatedCount++
+        }
+      }
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "ROSTER_CSV_IMPORTED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Imported roster CSV: created=$importedCount, updated=$updatedCount, skipped=${parsed.errors.size}.",
+      )
+    }
+
+    val sections = rosterRepository.listRoster()
+      .map { it.section.trim() }
+      .filter { it.isNotEmpty() }
+      .distinct()
+      .sorted()
+
+    return RosterCsvImportResult(
+      importedCount = importedCount,
+      updatedCount = updatedCount,
+      skippedCount = parsed.errors.size,
+      errors = parsed.errors,
+      sectionsDetected = sections,
+      generatedPins = generatedPins,
+    )
+  }
+
+  fun getLiveDashboard(adminToken: String?, sectionFilter: String? = null): LiveDashboardSummary {
+    val now = clock.nowMs()
+    authenticateAdmin(adminToken, now)
+    val exam = examRepository.getExamDefinition()
+    val runtime = examRepository.getRuntimeState()
+    val roster = rosterRepository.listRoster()
+    val sessions = sessionRepository.listSessions()
+    val submissions = if (exam != null) submissionRepository.listSubmissions(exam.examId) else emptyList()
+    val alerts = teacherAlertRepository.listAlerts()
+    val answeredCounts = if (exam != null) {
+      roster.associate { entry ->
+        val count = answerRepository.getAcceptedAnswers(exam.examId, entry.studentId)
+          .count { it.payload.cleared != true }
+        entry.studentId to count
+      }
+    } else {
+      emptyMap()
+    }
+    return TeacherDashboardBuilder.buildDashboard(
+      exam = exam,
+      runtime = runtime,
+      roster = roster,
+      sessions = sessions,
+      submissions = submissions,
+      alerts = alerts,
+      answeredCountByStudent = answeredCounts,
+      nowMs = now,
+      disconnectThresholdMs = config.heartbeatDisconnectThresholdMs,
+      sectionFilter = sectionFilter,
+    )
+  }
+
+  fun resetStudentPin(adminToken: String?, studentId: String, newPin: String): RosterEntry {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    val trimmedPin = newPin.trim()
+    if (trimmedPin.length !in 4..16) {
+      throw validationFailedException("New student PIN must be 4-16 characters.")
+    }
+    val saltHex = pinHasher.newSaltHex()
+    val hashHex = pinHasher.hashPin(trimmedPin, saltHex)
+
+    val (updated, revokedSessions) = txRunner.runInTransaction {
+      val entry = rosterRepository.findByStudentId(studentId)
+        ?: throw EngineException(
+          httpStatus = 404,
+          error = ErrorResponse(ErrorCode.NOT_FOUND, "Student not found.", retryable = false),
+        )
+      val nextEntry = entry.copy(
+        pinSaltHex = saltHex,
+        pinHashHex = hashHex,
+        lockedByNotMe = false,
+        failedLoginAttempts = 0,
+        lockoutUntilMs = null,
+        replacementApproved = true,
+      )
+      rosterRepository.upsert(nextEntry)
+      teacherAlertRepository.resolveAlertsForStudent(studentId)
+
+      val revoked = mutableListOf<StudentSession>()
+      sessionRepository.listSessions()
+        .filter { it.studentId == studentId && it.revokedAtMs == null }
+        .forEach { sess ->
+          val rev = sess.copy(revokedAtMs = now, revocationReason = SessionRevocationReason.TEACHER_RESET)
+          sessionRepository.saveSession(rev)
+          revoked.add(rev)
+        }
+
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "STUDENT_PIN_RESET",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Reset hashed PIN and revoked ${revoked.size} active session(s) for $studentId.",
+      )
+      nextEntry to revoked
+    }
+
+    revokedSessions.forEach { sess ->
+      onLiveEvent(
+        LiveDispatchEvent.SessionRevoked(
+          sessionId = sess.sessionId,
+          studentId = sess.studentId,
+          reason = SessionRevocationReason.TEACHER_RESET,
+        ),
+      )
+    }
+    return updated
+  }
+
+  fun getResultsReport(adminToken: String?, sectionFilter: String? = null): ExamResultsReport {
+    val now = clock.nowMs()
+    authenticateAdmin(adminToken, now)
+    val exam = examRepository.getExamDefinition()
+    val roster = rosterRepository.listRoster()
+    val sessions = sessionRepository.listSessions()
+    val acceptedByStudent = if (exam != null) {
+      roster.associate { entry ->
+        entry.studentId to answerRepository.getAcceptedAnswers(exam.examId, entry.studentId)
+      }
+    } else {
+      emptyMap()
+    }
+    val submissionsByStudent = if (exam != null) {
+      submissionRepository.listSubmissions(exam.examId).associateBy { it.studentId }
+    } else {
+      emptyMap()
+    }
+    return ExamGradingEngine.grade(
+      exam = exam,
+      roster = roster,
+      sessions = sessions,
+      acceptedAnswersByStudent = acceptedByStudent,
+      submissionsByStudent = submissionsByStudent,
+      gradedAtMs = now,
+      sectionFilter = sectionFilter,
+    )
+  }
+
+  fun regradeQuestion(adminToken: String?, request: RegradeRequest): ExamResultsReport {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    txRunner.runInTransaction {
+      val exam = examRepository.getExamDefinition()
+        ?: throw EngineException(
+          httpStatus = 404,
+          error = ErrorResponse(ErrorCode.NOT_FOUND, "No exam loaded.", retryable = false),
+        )
+      val (updatedExam, record) = try {
+        TeacherDashboardBuilder.applyRegrade(exam, request, adminId, now)
+      } catch (e: IllegalArgumentException) {
+        throw validationFailedException(e.message ?: "Invalid regrade request.")
+      }
+      examRepository.saveExamDefinition(updatedExam)
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "EXAM_REGRADED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Regrade v${record.version} on ${record.questionId} (${record.action.name}): ${record.reason}",
+      )
+    }
+    return getResultsReport(adminToken)
+  }
+
+  fun exportResultsCsv(adminToken: String?, sectionFilter: String? = null): String {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    val report = getResultsReport(adminToken, sectionFilter)
+    val csv = ResultsCsvExporter.exportResultsCsv(report)
+    txRunner.runInTransaction {
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "RESULTS_CSV_EXPORTED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Exported results CSV for exam=${report.examId ?: "none"} rows=${report.studentResults.size} regradeV=${report.regradeVersion}.",
+      )
+    }
+    return csv
+  }
+
+  fun createMakeUpExam(adminToken: String?, request: MakeUpExamRequest): MakeUpExamResult {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    val cleanTitle = request.newTitle.trim()
+    val cleanJoinCode = request.newJoinCode.trim().uppercase().filter { it.isLetterOrDigit() }
+    val cleanSection = request.sectionName?.trim()?.take(64)?.takeIf { it.isNotEmpty() }
+
+    if (cleanTitle.length !in 2..120) {
+      throw validationFailedException("Make-up exam title must be 2-120 characters.")
+    }
+    if (cleanJoinCode.length !in 4..16) {
+      throw validationFailedException("Make-up join code must be 4-16 alphanumeric characters.")
+    }
+    if (request.durationMinutes !in 1..480) {
+      throw validationFailedException("Make-up duration must be 1-480 minutes.")
+    }
+
+    val existingExam = examRepository.getExamDefinition()
+      ?: throw EngineException(
+        httpStatus = 404,
+        error = ErrorResponse(ErrorCode.NOT_FOUND, "No source exam loaded for make-up creation.", retryable = false),
+      )
+    val runtime = examRepository.getRuntimeState()
+    if (runtime.status == ExamStatus.ACTIVE || runtime.status == ExamStatus.PAUSED) {
+      throw EngineException(
+        httpStatus = 409,
+        error = ErrorResponse(
+          ErrorCode.VALIDATION_FAILED,
+          "End the active exam before creating a make-up session.",
+          retryable = false,
+        ),
+      )
+    }
+
+    val existingRoster = rosterRepository.listRoster()
+    val submissions = submissionRepository.listSubmissions(existingExam.examId)
+      .map { it.studentId }
+      .toSet()
+
+    val selectedStudents: List<RosterEntry> = if (request.studentIds.isNotEmpty()) {
+      val requestedSet = request.studentIds.map { it.trim() }.toSet()
+      existingRoster.filter { it.studentId in requestedSet }
+    } else {
+      // Default to absent / unsubmitted students from the previous sitting.
+      existingRoster.filter { it.studentId !in submissions }
+    }
+
+    if (selectedStudents.isEmpty()) {
+      throw validationFailedException(
+        "No eligible students found for make-up exam (provide studentIds or ensure at least one student did not submit).",
+      )
+    }
+
+    val generatedPins = mutableListOf<GeneratedStudentPin>()
+    val freshRoster = selectedStudents.map { entry ->
+      val pin = generateRandomNumericPin(6)
+      val saltHex = pinHasher.newSaltHex()
+      val hashHex = pinHasher.hashPin(pin, saltHex)
+      val targetSection = cleanSection ?: entry.section
+      generatedPins.add(
+        GeneratedStudentPin(
+          studentId = entry.studentId,
+          displayName = entry.displayName,
+          section = targetSection,
+          pin = pin,
+        ),
+      )
+      RosterEntry(
+        studentId = entry.studentId,
+        displayName = entry.displayName,
+        pinHashHex = hashHex,
+        pinSaltHex = saltHex,
+        section = targetSection,
+      )
+    }
+
+    val newExamId = request.newExamId?.trim()?.takeIf { it.isNotEmpty() }
+      ?: "${existingExam.examId}_makeup_${UUID.randomUUID().toString().replace("-", "").take(6)}"
+
+    val makeUpExam = existingExam.copy(
+      examId = newExamId,
+      title = cleanTitle,
+      joinCode = cleanJoinCode,
+      defaultDurationMs = request.durationMinutes * 60_000L,
+      shuffleQuestions = request.shuffleQuestions,
+      shuffleOptions = request.shuffleOptions,
+      sectionName = cleanSection,
+      isPracticeMode = request.isPracticeMode,
+      parentExamId = existingExam.examId,
+      regradeVersion = 0,
+      regradeHistory = emptyList(),
+    )
+
+    txRunner.runInTransaction {
+      examRepository.resetForMakeUpExam(makeUpExam, freshRoster)
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "MAKEUP_EXAM_CREATED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Created make-up exam $newExamId from ${existingExam.examId} for ${freshRoster.size} student(s).",
+      )
+    }
+
+    onLiveEvent(LiveDispatchEvent.ExamStatusBroadcast(ExamStatus.NOT_STARTED, null, now))
+
+    return MakeUpExamResult(
+      examId = makeUpExam.examId,
+      title = makeUpExam.title,
+      joinCode = makeUpExam.joinCode,
+      sectionName = makeUpExam.sectionName,
+      parentExamId = makeUpExam.parentExamId,
+      studentCount = freshRoster.size,
+      generatedPins = generatedPins,
+    )
+  }
+
+  private fun generateRandomNumericPin(digits: Int): String {
+    val sb = StringBuilder(digits)
+    repeat(digits) {
+      sb.append(secureRandom.nextInt(10))
+    }
+    return sb.toString()
   }
 
   // -------------------------------------------------------------------------

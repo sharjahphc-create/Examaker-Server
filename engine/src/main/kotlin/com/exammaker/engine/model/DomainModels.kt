@@ -1,5 +1,7 @@
 package com.exammaker.engine.model
 
+import kotlinx.serialization.Serializable
+
 /**
  * Server-only answer key. NEVER serialized to any student endpoint before authorized release.
  */
@@ -9,6 +11,24 @@ sealed class AnswerKey {
   data class TrueFalse(val correctValue: Boolean) : AnswerKey()
   data class ShortAnswer(val acceptedAnswers: Set<String>) : AnswerKey()
 }
+
+@Serializable
+enum class RegradeAction {
+  UPDATE_ANSWER_KEY,
+  VOID_QUESTION,
+  UNVOID_QUESTION,
+  UPDATE_POINTS,
+}
+
+@Serializable
+data class RegradeRecord(
+  val version: Int,
+  val timestampMs: Long,
+  val adminId: String,
+  val questionId: String,
+  val action: RegradeAction,
+  val reason: String,
+)
 
 data class ServerOption(
   val optionId: String,
@@ -24,6 +44,7 @@ data class ServerQuestion(
   val assetIds: List<String>? = null,
   val options: List<ServerOption>? = null,
   val answerKey: AnswerKey? = null,
+  val voided: Boolean = false,
 )
 
 data class ExamAsset(
@@ -56,6 +77,11 @@ data class ExamDefinition(
   val shuffleOptions: Boolean = false,
   val questions: List<ServerQuestion>,
   val assets: Map<String, ExamAsset> = emptyMap(),
+  val sectionName: String? = null,
+  val isPracticeMode: Boolean = false,
+  val parentExamId: String? = null,
+  val regradeVersion: Int = 0,
+  val regradeHistory: List<RegradeRecord> = emptyList(),
 )
 
 data class ExamRuntimeState(
@@ -77,6 +103,7 @@ data class RosterEntry(
   val failedLoginAttempts: Int = 0,
   val lockoutUntilMs: Long? = null,
   val replacementApproved: Boolean = false,
+  val section: String = "",
 )
 
 data class StudentSession(

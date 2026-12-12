@@ -141,6 +141,20 @@ class InMemoryExamStore :
     runtimeState = state
   }
 
+  override fun resetForMakeUpExam(newExam: ExamDefinition, newRoster: List<RosterEntry>) = lock.withLock {
+    examDefinition = newExam
+    runtimeState = ExamRuntimeState()
+    sessionsById.clear()
+    committedEvents.clear()
+    answerHistory.clear()
+    acceptedAnswers.clear()
+    submissions.clear()
+    teacherAlerts.clear()
+    lifecycleEvents.clear()
+    roster.clear()
+    newRoster.forEach { roster[it.studentId] = it }
+  }
+
   override fun findByStudentId(studentId: String): RosterEntry? = lock.withLock {
     roster[studentId]
   }

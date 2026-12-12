@@ -22,6 +22,7 @@ import com.example.host.backup.SafBackupManager
 import com.example.host.power.HostReadinessProbe
 import com.example.host.ui.HostAppShell
 import com.example.host.ui.HostViewModel
+import com.example.host.ui.TeacherCallbacks
 import com.example.ui.theme.ExamMakerHostTheme
 
 class MainActivity : ComponentActivity() {
@@ -79,6 +80,25 @@ class MainActivity : ComponentActivity() {
           }
         }
 
+        val importRosterCsvLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.OpenDocument(),
+        ) { sourceUri ->
+          if (sourceUri != null) {
+            hostViewModel.onRosterCsvSelected(
+              uri = sourceUri,
+              defaultSection = uiState.selectedSectionFilter.orEmpty(),
+            )
+          }
+        }
+
+        val exportResultsCsvLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.CreateDocument("text/csv"),
+        ) { targetUri ->
+          if (targetUri != null) {
+            hostViewModel.onExportResultsCsvSelected(targetUri)
+          }
+        }
+
         HostAppShell(
           state = uiState,
           needsNotificationPermission = !hasNotificationPermission,
@@ -114,6 +134,33 @@ class MainActivity : ComponentActivity() {
               context.startActivity(HostReadinessProbe.createBatteryOptimizationSettingsIntent(context))
             }
           },
+          teacherCallbacks = TeacherCallbacks(
+            onRefreshTeacher = hostViewModel::refreshTeacherState,
+            onSelectSectionFilter = hostViewModel::selectSectionFilter,
+            onConfigureExam = hostViewModel::configureExam,
+            onStartExam = hostViewModel::startExam,
+            onPauseExam = hostViewModel::pauseExam,
+            onResumeExam = hostViewModel::resumeExam,
+            onEndExam = hostViewModel::endExam,
+            onImportRosterCsv = {
+              importRosterCsvLauncher.launch(
+                arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*"),
+              )
+            },
+            onExtendStudentDeadline = hostViewModel::extendStudentDeadline,
+            onApproveReplacement = hostViewModel::approveSessionReplacement,
+            onUnlockStudent = hostViewModel::unlockStudentAccount,
+            onClearNotMe = hostViewModel::clearNotMeLock,
+            onResetStudentPin = hostViewModel::resetStudentPin,
+            onRegradeQuestion = hostViewModel::regradeQuestion,
+            onExportResultsCsv = {
+              val slug = (uiState.resultsReport?.examId ?: "exam").filter { it.isLetterOrDigit() || it == '_' }
+              exportResultsCsvLauncher.launch("${slug}_results.csv")
+            },
+            onCreateMakeUpExam = hostViewModel::createMakeUpExam,
+            onDismissGeneratedPins = hostViewModel::dismissGeneratedPins,
+            onClearTeacherMessages = hostViewModel::clearTeacherMessages,
+          ),
         )
       }
     }

@@ -6,14 +6,26 @@ import com.exammaker.engine.crypto.CanonicalJson
 import com.exammaker.engine.model.AnswerBatchRequest
 import com.exammaker.engine.model.ErrorCode
 import com.exammaker.engine.model.ErrorResponse
+import com.exammaker.engine.model.ExamRuntimeState
 import com.exammaker.engine.model.HeartbeatRequest
 import com.exammaker.engine.model.LifecycleBatchRequest
 import com.exammaker.engine.model.LoginRequest
 import com.exammaker.engine.model.StudentSession
 import com.exammaker.engine.model.SubmissionRequest
+import com.exammaker.engine.teacher.ConfigureExamRequest
+import com.exammaker.engine.teacher.ExamControlResponse
+import com.exammaker.engine.teacher.ExtendDeadlineRequest
+import com.exammaker.engine.teacher.MakeUpExamRequest
+import com.exammaker.engine.teacher.RegradeRequest
+import com.exammaker.engine.teacher.ResetPinRequest
+import com.exammaker.engine.teacher.RosterCsvImportRequest
+import com.exammaker.engine.teacher.StudentActionResponse
+import com.exammaker.engine.teacher.TeacherLoginRequest
+import com.exammaker.engine.teacher.TeacherLoginResponse
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.withCharset
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
@@ -31,6 +43,7 @@ import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
@@ -46,6 +59,8 @@ import kotlinx.serialization.SerializationException
 
 const val MAX_ANSWER_BODY_BYTES = 8 * 1024
 const val MAX_STANDARD_JSON_BODY_BYTES = 4 * 1024
+const val MAX_TEACHER_JSON_BODY_BYTES = 16 * 1024
+const val MAX_TEACHER_CSV_BODY_BYTES = 256 * 1024
 
 private val WS_AUTHORIZED_SESSION_KEY = AttributeKey<StudentSession>("wsAuthorizedSession")
 
@@ -302,5 +317,202 @@ fun Application.configureExamMakerRoutes(
         )
       }
     }
+
+    // -----------------------------------------------------------------------
+    // Milestone S6 — Dedicated Teacher API (/v1/teacher/*, api/teacher-openapi.yaml)
+    // Strictly separated from student tokens: student Bearer tokens always get 403 FORBIDDEN.
+    // -----------------------------------------------------------------------
+    val teacherQueryGuardPlugin = createRouteScopedPlugin("TeacherQueryGuard") {
+      onCall { call ->
+        if (FORBIDDEN_TOKEN_QUERY_PARAMS.any { !call.request.queryParameters[it].isNullOrBlank() }) {
+          call.respond(
+            HttpStatusCode.Unauthorized,
+            ErrorResponse(
+              code = ErrorCode.INVALID_CREDENTIALS,
+              message = "Tokens must be sent in the Authorization header, never in URLs.",
+              retryable = false,
+            ),
+          )
+        }
+      }
+    }
+
+    route("/v1/teacher") {
+      install(teacherQueryGuardPlugin)
+
+      post("/login") {
+        val clientKey = call.request.origin.remoteHost
+        val (body, _) = readBoundedJson(call, TeacherLoginRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
+        val result = engine.loginAdmin(body.password, clientKey)
+        call.respond(
+          HttpStatusCode.OK,
+          TeacherLoginResponse(
+            adminToken = result.adminToken,
+            adminId = result.adminId,
+            expiresAtMs = result.expiresAtMs,
+          ),
+        )
+      }
+
+      post("/logout") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        engine.logoutAdmin(auth)
+        call.respond(HttpStatusCode.NoContent)
+      }
+
+      get("/dashboard") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val section = call.request.queryParameters["section"]?.trim()?.takeIf { it.isNotEmpty() }
+        call.respond(HttpStatusCode.OK, engine.getLiveDashboard(auth, section))
+      }
+
+      post("/exam/configure") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val (body, _) = readBoundedJson(call, ConfigureExamRequest.serializer(), MAX_TEACHER_JSON_BODY_BYTES)
+        call.respond(HttpStatusCode.OK, engine.configureExam(auth, body))
+      }
+
+      post("/exam/start") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        call.respond(HttpStatusCode.OK, engine.startExam(auth).toControlResponse())
+      }
+
+      post("/exam/pause") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        call.respond(HttpStatusCode.OK, engine.pauseExam(auth).toControlResponse())
+      }
+
+      post("/exam/resume") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        call.respond(HttpStatusCode.OK, engine.resumeExam(auth).toControlResponse())
+      }
+
+      post("/exam/end") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        call.respond(HttpStatusCode.OK, engine.endExam(auth).toControlResponse())
+      }
+
+      post("/roster/import") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val (body, _) = readBoundedJson(call, RosterCsvImportRequest.serializer(), MAX_TEACHER_CSV_BODY_BYTES)
+        call.respond(HttpStatusCode.OK, engine.importRosterCsv(auth, body))
+      }
+
+      post("/students/{studentId}/extend") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val studentId = call.parameters["studentId"].orEmpty()
+        val (body, _) = readBoundedJson(call, ExtendDeadlineRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
+        if (body.additionalMinutes !in 1..180) {
+          throw EngineException(
+            httpStatus = 422,
+            error = ErrorResponse(
+              code = ErrorCode.VALIDATION_FAILED,
+              message = "Extension must be between 1 and 180 minutes.",
+              retryable = false,
+            ),
+          )
+        }
+        engine.extendStudentDeadline(auth, studentId, body.additionalMinutes * 60_000L)
+        call.respond(
+          HttpStatusCode.OK,
+          StudentActionResponse(
+            studentId = studentId,
+            summary = "Extended deadline by ${body.additionalMinutes} minutes.",
+          ),
+        )
+      }
+
+      post("/students/{studentId}/approve-replacement") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val studentId = call.parameters["studentId"].orEmpty()
+        engine.approveSessionReplacement(auth, studentId)
+        call.respond(
+          HttpStatusCode.OK,
+          StudentActionResponse(
+            studentId = studentId,
+            summary = "Approved session replacement.",
+          ),
+        )
+      }
+
+      post("/students/{studentId}/unlock") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val studentId = call.parameters["studentId"].orEmpty()
+        engine.unlockStudentAccount(auth, studentId)
+        call.respond(
+          HttpStatusCode.OK,
+          StudentActionResponse(
+            studentId = studentId,
+            summary = "Unlocked student account.",
+          ),
+        )
+      }
+
+      post("/students/{studentId}/clear-not-me") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val studentId = call.parameters["studentId"].orEmpty()
+        engine.clearNotMeLock(auth, studentId)
+        call.respond(
+          HttpStatusCode.OK,
+          StudentActionResponse(
+            studentId = studentId,
+            summary = "Cleared Not Me lock.",
+          ),
+        )
+      }
+
+      post("/students/{studentId}/reset-pin") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val studentId = call.parameters["studentId"].orEmpty()
+        val (body, _) = readBoundedJson(call, ResetPinRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
+        engine.resetStudentPin(auth, studentId, body.newPin)
+        call.respond(
+          HttpStatusCode.OK,
+          StudentActionResponse(
+            studentId = studentId,
+            summary = "Reset student PIN and revoked active sessions.",
+          ),
+        )
+      }
+
+      get("/results") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val section = call.request.queryParameters["section"]?.trim()?.takeIf { it.isNotEmpty() }
+        call.respond(HttpStatusCode.OK, engine.getResultsReport(auth, section))
+      }
+
+      post("/regrade") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val (body, _) = readBoundedJson(call, RegradeRequest.serializer(), MAX_TEACHER_JSON_BODY_BYTES)
+        call.respond(HttpStatusCode.OK, engine.regradeQuestion(auth, body))
+      }
+
+      get("/results/export") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val section = call.request.queryParameters["section"]?.trim()?.takeIf { it.isNotEmpty() }
+        val csv = engine.exportResultsCsv(auth, section)
+        call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"exam_results.csv\"")
+        call.respondText(
+          text = csv,
+          contentType = ContentType.Text.CSV.withCharset(Charsets.UTF_8),
+          status = HttpStatusCode.OK,
+        )
+      }
+
+      post("/makeup") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val (body, _) = readBoundedJson(call, MakeUpExamRequest.serializer(), MAX_TEACHER_JSON_BODY_BYTES)
+        call.respond(HttpStatusCode.OK, engine.createMakeUpExam(auth, body))
+      }
+    }
   }
 }
+
+private fun ExamRuntimeState.toControlResponse() = ExamControlResponse(
+  status = status,
+  startedAtMs = startedAtMs,
+  baseDeadlineMs = baseDeadlineMs,
+  pausedAtMs = pausedAtMs,
+  totalPausedMs = totalPausedMs,
+  endedAtMs = endedAtMs,
+)

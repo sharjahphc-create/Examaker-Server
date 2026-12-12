@@ -1,0 +1,917 @@
+# ExamMaker Teacher / Admin Local API Contract (Draft 0.1.0-draft)
+# Separate from api/openapi.yaml (Student API contract 0.2.0-draft).
+# Security rules:
+# - All /v1/teacher/* routes (except POST /v1/teacher/login) require a TEACHER_ADMIN Bearer token.
+# - Student Bearer tokens MUST be rejected with HTTP 403 FORBIDDEN and logged to the audit chain.
+# - Teacher tokens MUST NEVER be accepted on student routes (403 FORBIDDEN).
+# - Answer keys, grading breakdowns, and roster management exist ONLY on teacher routes and never
+#   on student endpoints before authorized release.
+# - Tokens must only be sent in the Authorization header, never in URL query parameters.
+
+openapi: 3.1.0
+info:
+  title: ExamMaker Teacher Local API
+  version: 0.1.0-draft
+  description: >
+    Local HTTPS teacher/proctor administration API for the ExamMaker Android and Windows hosts.
+    Covers authentication, roster CSV import, sections, practice mode, live dashboard,
+    exam lifecycle controls, deadline extensions, student recovery, grading, question analysis,
+    regrade, CSV result export, and make-up exam creation.
+
+servers:
+  - url: https://{host}:{port}
+    variables:
+      host:
+        default: 192.168.1.20
+      port:
+        default: "8443"
+
+security:
+  - TeacherBearerAuth: []
+
+paths:
+  /v1/teacher/login:
+    post:
+      summary: Authenticate teacher admin password and issue an exam-scoped teacher Bearer token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TeacherLoginRequest'
+      responses:
+        '200':
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeacherLoginResponse'
+        '401':
+          description: Invalid password or account temporarily locked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/teacher/logout:
+    post:
+      summary: Revoke current teacher admin token
+      responses:
+        '204':
+          description: Revoked
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/dashboard:
+    get:
+      summary: Fetch live exam dashboard with plain status line, needs-review list, and student statuses
+      parameters:
+        - name: section
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        '200':
+          description: Live dashboard snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LiveDashboardSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/exam/configure:
+    post:
+      summary: Configure exam title, join code, section, practice mode, duration, and shuffling (when NOT_STARTED)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigureExamRequest'
+      responses:
+        '200':
+          description: Updated dashboard snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LiveDashboardSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Exam already started or ended
+
+  /v1/teacher/exam/start:
+    post:
+      summary: Start the loaded exam (NOT_STARTED -> ACTIVE)
+      responses:
+        '200':
+          description: Updated exam runtime status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExamControlResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Invalid state transition
+
+  /v1/teacher/exam/pause:
+    post:
+      summary: Pause an active exam (ACTIVE -> PAUSED)
+      responses:
+        '200':
+          description: Updated exam runtime status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExamControlResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Invalid state transition
+
+  /v1/teacher/exam/resume:
+    post:
+      summary: Resume a paused exam (PAUSED -> ACTIVE) and shift deadline by pause duration
+      responses:
+        '200':
+          description: Updated exam runtime status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExamControlResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Invalid state transition
+
+  /v1/teacher/exam/end:
+    post:
+      summary: End the exam and server-finalize confirmed unsubmitted students
+      responses:
+        '200':
+          description: Updated exam runtime status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExamControlResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/roster/import:
+    post:
+      summary: Import student roster rows from CSV (max 256 KB body, max 500 rows)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RosterCsvImportRequest'
+      responses:
+        '200':
+          description: Import summary (with one-time generated PINs only for rows that omitted PIN)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RosterCsvImportResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          description: Payload too large
+        '422':
+          description: CSV validation failed
+
+  /v1/teacher/students/{studentId}/extend:
+    post:
+      summary: Extend a single student's deadline by additional milliseconds
+      parameters:
+        - $ref: '#/components/parameters/StudentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtendDeadlineRequest'
+      responses:
+        '200':
+          description: Extension applied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudentActionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Student not found
+
+  /v1/teacher/students/{studentId}/approve-replacement:
+    post:
+      summary: Approve session replacement so a student can log in on a replacement device
+      parameters:
+        - $ref: '#/components/parameters/StudentId'
+      responses:
+        '200':
+          description: Replacement approved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudentActionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/students/{studentId}/unlock:
+    post:
+      summary: Unlock a student's temporary failed-PIN lockout and resolve lock alerts
+      parameters:
+        - $ref: '#/components/parameters/StudentId'
+      responses:
+        '200':
+          description: Unlocked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudentActionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/students/{studentId}/clear-not-me:
+    post:
+      summary: Clear a student's "Not me" identity lock and resolve related alerts
+      parameters:
+        - $ref: '#/components/parameters/StudentId'
+      responses:
+        '200':
+          description: Lock cleared
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudentActionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/students/{studentId}/reset-pin:
+    post:
+      summary: Issue a new hashed PIN for student recovery and revoke active sessions
+      parameters:
+        - $ref: '#/components/parameters/StudentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetPinRequest'
+      responses:
+        '200':
+          description: PIN reset and hashed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudentActionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/results:
+    get:
+      summary: Compute student scores, summary statistics, and per-question analysis
+      parameters:
+        - name: section
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        '200':
+          description: Graded exam results and question analysis
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExamResultsReport'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/regrade:
+    post:
+      summary: Update an answer key, void/unvoid a question, or adjust points with audit trail and recompute results
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegradeRequest'
+      responses:
+        '200':
+          description: Updated graded results report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExamResultsReport'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: Invalid regrade payload
+
+  /v1/teacher/results/export:
+    get:
+      summary: Export formula-safe CSV of graded student results (no PINs, tokens, or secrets)
+      parameters:
+        - name: section
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        '200':
+          description: CSV file content
+          content:
+            text/csv:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/makeup:
+    post:
+      summary: Create a make-up exam session for absent or selected students once the current exam is ended
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MakeUpExamRequest'
+      responses:
+        '200':
+          description: Make-up exam created with one-time PINs for included students
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MakeUpExamResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Cannot create make-up while exam is ACTIVE or PAUSED
+
+components:
+  securitySchemes:
+    TeacherBearerAuth:
+      type: http
+      scheme: bearer
+      description: Teacher admin token returned by POST /v1/teacher/login. Student tokens are rejected with 403 FORBIDDEN.
+
+  parameters:
+    StudentId:
+      name: studentId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+
+  responses:
+    Unauthorized:
+      description: Missing, expired, or revoked teacher token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: Wrong token type (for example a student token presented to a teacher endpoint)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [code, message, retryable]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        retryable:
+          type: boolean
+        retryAfterMs:
+          type: integer
+          format: int64
+          nullable: true
+
+    TeacherLoginRequest:
+      type: object
+      required: [password]
+      properties:
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+
+    TeacherLoginResponse:
+      type: object
+      required: [adminToken, adminId, expiresAtMs]
+      properties:
+        adminToken:
+          type: string
+        adminId:
+          type: string
+        expiresAtMs:
+          type: integer
+          format: int64
+
+    ExamControlResponse:
+      type: object
+      required: [status, totalPausedMs]
+      properties:
+        status:
+          type: string
+          enum: [NOT_STARTED, ACTIVE, PAUSED, ENDED]
+        startedAtMs:
+          type: integer
+          format: int64
+          nullable: true
+        baseDeadlineMs:
+          type: integer
+          format: int64
+          nullable: true
+        pausedAtMs:
+          type: integer
+          format: int64
+          nullable: true
+        totalPausedMs:
+          type: integer
+          format: int64
+        endedAtMs:
+          type: integer
+          format: int64
+          nullable: true
+
+    ConfigureExamRequest:
+      type: object
+      required: [title, joinCode, durationMinutes]
+      properties:
+        title:
+          type: string
+        joinCode:
+          type: string
+        sectionName:
+          type: string
+          nullable: true
+        isPracticeMode:
+          type: boolean
+        durationMinutes:
+          type: integer
+        shuffleQuestions:
+          type: boolean
+        shuffleOptions:
+          type: boolean
+
+    RosterCsvImportRequest:
+      type: object
+      required: [csvText]
+      properties:
+        csvText:
+          type: string
+        defaultSection:
+          type: string
+
+    GeneratedStudentPin:
+      type: object
+      required: [studentId, displayName, section, pin]
+      properties:
+        studentId:
+          type: string
+        displayName:
+          type: string
+        section:
+          type: string
+        pin:
+          type: string
+
+    RosterCsvImportResult:
+      type: object
+      required: [importedCount, updatedCount, skippedCount, errors, sectionsDetected, generatedPins]
+      properties:
+        importedCount:
+          type: integer
+        updatedCount:
+          type: integer
+        skippedCount:
+          type: integer
+        errors:
+          type: array
+          items:
+            type: string
+        sectionsDetected:
+          type: array
+          items:
+            type: string
+        generatedPins:
+          type: array
+          items:
+            $ref: '#/components/schemas/GeneratedStudentPin'
+
+    ExtendDeadlineRequest:
+      type: object
+      required: [additionalMinutes]
+      properties:
+        additionalMinutes:
+          type: integer
+          minimum: 1
+          maximum: 240
+
+    ResetPinRequest:
+      type: object
+      required: [newPin]
+      properties:
+        newPin:
+          type: string
+          minLength: 4
+          maxLength: 16
+
+    StudentActionResponse:
+      type: object
+      required: [studentId, summary]
+      properties:
+        studentId:
+          type: string
+        summary:
+          type: string
+
+    NeedsReviewItem:
+      type: object
+      required: [id, kind, studentId, displayName, section, title, detail, severity, timestampMs]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [NOT_ME_LOCK, ACCOUNT_LOCKED, DISCONNECTED, LIFECYCLE_ALERT, UNCONFIRMED_IDENTITY, SERVER_FINALIZED]
+        studentId:
+          type: string
+        displayName:
+          type: string
+        section:
+          type: string
+        title:
+          type: string
+        detail:
+          type: string
+        severity:
+          type: string
+          enum: [HIGH, MEDIUM, INFO]
+        timestampMs:
+          type: integer
+          format: int64
+
+    TeacherStudentRow:
+      type: object
+      required: [studentId, displayName, section, status, connected, disconnected, lockedByNotMe, accountLocked, extraTimeMs, replacementApproved, answeredCount, totalQuestions, serverFinalized]
+      properties:
+        studentId:
+          type: string
+        displayName:
+          type: string
+        section:
+          type: string
+        status:
+          type: string
+        connected:
+          type: boolean
+        disconnected:
+          type: boolean
+        lockedByNotMe:
+          type: boolean
+        accountLocked:
+          type: boolean
+        extraTimeMs:
+          type: integer
+          format: int64
+        replacementApproved:
+          type: boolean
+        answeredCount:
+          type: integer
+        totalQuestions:
+          type: integer
+        submittedAtMs:
+          type: integer
+          format: int64
+          nullable: true
+        serverFinalized:
+          type: boolean
+
+    LiveDashboardSummary:
+      type: object
+      required: [examStatus, isPracticeMode, serverTimeMs, totalRoster, submittedCount, serverFinalizedCount, activeConnectedCount, disconnectedCount, notLoggedInCount, needsReviewCount, plainStatusLine, sections, needsReview, students]
+      properties:
+        examId:
+          type: string
+          nullable: true
+        examTitle:
+          type: string
+          nullable: true
+        joinCode:
+          type: string
+          nullable: true
+        sectionName:
+          type: string
+          nullable: true
+        isPracticeMode:
+          type: boolean
+        examStatus:
+          type: string
+          enum: [NOT_STARTED, ACTIVE, PAUSED, ENDED]
+        baseDeadlineMs:
+          type: integer
+          format: int64
+          nullable: true
+        serverTimeMs:
+          type: integer
+          format: int64
+        totalRoster:
+          type: integer
+        submittedCount:
+          type: integer
+        serverFinalizedCount:
+          type: integer
+        activeConnectedCount:
+          type: integer
+        disconnectedCount:
+          type: integer
+        notLoggedInCount:
+          type: integer
+        needsReviewCount:
+          type: integer
+        plainStatusLine:
+          type: string
+        sections:
+          type: array
+          items:
+            type: string
+        needsReview:
+          type: array
+          items:
+            $ref: '#/components/schemas/NeedsReviewItem'
+        students:
+          type: array
+          items:
+            $ref: '#/components/schemas/TeacherStudentRow'
+
+    StudentGradeRow:
+      type: object
+      required: [studentId, displayName, section, submissionStatus, earnedPoints, possiblePoints, percentage, correctCount, incorrectCount, unansweredCount, manualReviewCount, serverFinalized]
+      properties:
+        studentId:
+          type: string
+        displayName:
+          type: string
+        section:
+          type: string
+        submissionStatus:
+          type: string
+        earnedPoints:
+          type: number
+          format: double
+        possiblePoints:
+          type: number
+          format: double
+        percentage:
+          type: number
+          format: double
+        correctCount:
+          type: integer
+        incorrectCount:
+          type: integer
+        unansweredCount:
+          type: integer
+        manualReviewCount:
+          type: integer
+        serverFinalized:
+          type: boolean
+        receiptId:
+          type: string
+          nullable: true
+
+    QuestionAnalysisRow:
+      type: object
+      required: [questionId, prompt, type, points, voided, attemptedCount, correctCount, incorrectCount, unansweredCount, correctRatePercent, optionDistribution]
+      properties:
+        questionId:
+          type: string
+        prompt:
+          type: string
+        type:
+          type: string
+        points:
+          type: number
+          format: double
+        voided:
+          type: boolean
+        attemptedCount:
+          type: integer
+        correctCount:
+          type: integer
+        incorrectCount:
+          type: integer
+        unansweredCount:
+          type: integer
+        correctRatePercent:
+          type: number
+          format: double
+        optionDistribution:
+          type: object
+          additionalProperties:
+            type: integer
+
+    RegradeRecord:
+      type: object
+      required: [version, timestampMs, adminId, questionId, action, reason]
+      properties:
+        version:
+          type: integer
+        timestampMs:
+          type: integer
+          format: int64
+        adminId:
+          type: string
+        questionId:
+          type: string
+        action:
+          type: string
+          enum: [UPDATE_ANSWER_KEY, VOID_QUESTION, UNVOID_QUESTION, UPDATE_POINTS]
+        reason:
+          type: string
+
+    RegradeRequest:
+      type: object
+      required: [questionId, action, reason]
+      properties:
+        questionId:
+          type: string
+        action:
+          type: string
+          enum: [UPDATE_ANSWER_KEY, VOID_QUESTION, UNVOID_QUESTION, UPDATE_POINTS]
+        reason:
+          type: string
+        newPoints:
+          type: number
+          format: double
+          nullable: true
+        newCorrectOptionId:
+          type: string
+          nullable: true
+        newCorrectOptionIds:
+          type: array
+          items:
+            type: string
+          nullable: true
+        newTrueFalseValue:
+          type: boolean
+          nullable: true
+        newAcceptedShortAnswers:
+          type: array
+          items:
+            type: string
+          nullable: true
+
+    ExamResultsReport:
+      type: object
+      required: [isPracticeMode, regradeVersion, gradedAtMs, averagePercentage, medianPercentage, highestPercentage, lowestPercentage, studentResults, questionAnalysis, regradeHistory]
+      properties:
+        examId:
+          type: string
+          nullable: true
+        examTitle:
+          type: string
+          nullable: true
+        sectionName:
+          type: string
+          nullable: true
+        isPracticeMode:
+          type: boolean
+        regradeVersion:
+          type: integer
+        gradedAtMs:
+          type: integer
+          format: int64
+        averagePercentage:
+          type: number
+          format: double
+        medianPercentage:
+          type: number
+          format: double
+        highestPercentage:
+          type: number
+          format: double
+        lowestPercentage:
+          type: number
+          format: double
+        studentResults:
+          type: array
+          items:
+            $ref: '#/components/schemas/StudentGradeRow'
+        questionAnalysis:
+          type: array
+          items:
+            $ref: '#/components/schemas/QuestionAnalysisRow'
+        regradeHistory:
+          type: array
+          items:
+            $ref: '#/components/schemas/RegradeRecord'
+
+    MakeUpExamRequest:
+      type: object
+      required: [newTitle, newJoinCode, durationMinutes]
+      properties:
+        newExamId:
+          type: string
+          nullable: true
+        newTitle:
+          type: string
+        newJoinCode:
+          type: string
+        sectionName:
+          type: string
+          nullable: true
+        durationMinutes:
+          type: integer
+          minimum: 1
+          maximum: 480
+        studentIds:
+          type: array
+          items:
+            type: string
+        shuffleQuestions:
+          type: boolean
+        shuffleOptions:
+          type: boolean
+        isPracticeMode:
+          type: boolean
+
+    MakeUpExamResult:
+      type: object
+      required: [examId, title, joinCode, studentCount, generatedPins]
+      properties:
+        examId:
+          type: string
+        title:
+          type: string
+        joinCode:
+          type: string
+        sectionName:
+          type: string
+          nullable: true
+        parentExamId:
+          type: string
+          nullable: true
+        studentCount:
+          type: integer
+        generatedPins:
+          type: array
+          items:
+            $ref: '#/components/schemas/GeneratedStudentPin'

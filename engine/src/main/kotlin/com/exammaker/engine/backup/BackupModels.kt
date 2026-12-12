@@ -15,6 +15,7 @@ import com.exammaker.engine.model.LifecycleEventType
 import com.exammaker.engine.model.QuestionType
 import com.exammaker.engine.model.Receipt
 import com.exammaker.engine.model.RecordedLifecycleEvent
+import com.exammaker.engine.model.RegradeRecord
 import com.exammaker.engine.model.RosterEntry
 import com.exammaker.engine.model.ServerOption
 import com.exammaker.engine.model.ServerQuestion
@@ -103,6 +104,7 @@ data class BackupServerQuestion(
   val assetIds: List<String>? = null,
   val options: List<BackupServerOption>? = null,
   val answerKey: BackupAnswerKey? = null,
+  val voided: Boolean = false,
 )
 
 @Serializable
@@ -124,6 +126,11 @@ data class BackupExamDefinition(
   val shuffleOptions: Boolean = false,
   val questions: List<BackupServerQuestion>,
   val assets: List<BackupExamAsset> = emptyList(),
+  val sectionName: String? = null,
+  val isPracticeMode: Boolean = false,
+  val parentExamId: String? = null,
+  val regradeVersion: Int = 0,
+  val regradeHistory: List<RegradeRecord> = emptyList(),
 )
 
 @Serializable
@@ -148,6 +155,7 @@ data class BackupSanitizedRosterEntry(
   val failedLoginAttempts: Int = 0,
   val lockoutUntilMs: Long? = null,
   val replacementApproved: Boolean = false,
+  val section: String = "",
 )
 
 /**
@@ -333,6 +341,7 @@ object BackupMappers {
         assetIds = q.assetIds,
         options = q.options?.map { o -> BackupServerOption(o.optionId, o.text, o.assetId) },
         answerKey = q.answerKey?.toBackup(),
+        voided = q.voided,
       )
     },
     assets = assets.values.sortedBy { it.assetId }.map { a ->
@@ -342,6 +351,11 @@ object BackupMappers {
         bytesBase64 = Base64.getEncoder().encodeToString(a.bytes),
       )
     },
+    sectionName = sectionName,
+    isPracticeMode = isPracticeMode,
+    parentExamId = parentExamId,
+    regradeVersion = regradeVersion,
+    regradeHistory = regradeHistory,
   )
 
   fun BackupExamDefinition.toDomain(): ExamDefinition = ExamDefinition(
@@ -362,6 +376,7 @@ object BackupMappers {
         assetIds = q.assetIds,
         options = q.options?.map { o -> ServerOption(o.optionId, o.text, o.assetId) },
         answerKey = q.answerKey?.toDomain(),
+        voided = q.voided,
       )
     },
     assets = assets.associate { a ->
@@ -371,6 +386,11 @@ object BackupMappers {
         bytes = Base64.getDecoder().decode(a.bytesBase64),
       )
     },
+    sectionName = sectionName,
+    isPracticeMode = isPracticeMode,
+    parentExamId = parentExamId,
+    regradeVersion = regradeVersion,
+    regradeHistory = regradeHistory,
   )
 
   fun ExamRuntimeState.toBackup(): BackupExamRuntimeState = BackupExamRuntimeState(
@@ -399,6 +419,7 @@ object BackupMappers {
     failedLoginAttempts = failedLoginAttempts,
     lockoutUntilMs = lockoutUntilMs,
     replacementApproved = replacementApproved,
+    section = section,
   )
 
   fun BackupSanitizedRosterEntry.toDomain(): RosterEntry = RosterEntry(
@@ -411,6 +432,7 @@ object BackupMappers {
     failedLoginAttempts = failedLoginAttempts,
     lockoutUntilMs = lockoutUntilMs,
     replacementApproved = replacementApproved,
+    section = section,
   )
 
   fun StudentSession.toBackup(): BackupSanitizedSession = BackupSanitizedSession(

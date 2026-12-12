@@ -28,6 +28,7 @@ data class ExamRuntimeStateEntity(
 data class RosterEntryEntity(
   @PrimaryKey val studentId: String,
   val displayName: String,
+  @ColumnInfo(defaultValue = "") val section: String = "",
   val pinHashHex: String,
   val pinSaltHex: String,
   val extraTimeMs: Long = 0L,
