@@ -2,7 +2,7 @@
 
 **Last updated:** Milestone S0–S2  
 **Branch / Git:** No `.git` directory in this AI Studio workspace (see `QUESTIONS.md` #1).  
-**Build status:** `compile_applet` **PASSED**; `./gradlew :engine:test :app:testDebugUnitTest --rerun-tasks` **PASSED** (`BUILD SUCCESSFUL in 24s`).  
+**Build status:** `compile_applet` **PASSED**; `./gradlew :engine:test :app:testDebugUnitTest --rerun-tasks` **PASSED** (`BUILD SUCCESSFUL in 21s`).  
 **API contract:** `public/assets/aistudio/openapi_7ea9c8ed.yaml` (draft `0.1.0-draft`) — **NOT modified**.
 
 ---
@@ -44,8 +44,8 @@
 ### Implemented & Tested — Android Host Skeleton (`:app`)
 - Unique `applicationId` set to `com.aistudio.exammaker.host.kmpzq` (`namespace = "com.example"` unchanged, `signingConfigs` unchanged).
 - `ExamMakerKtorApp.kt`: Ktor 3.1.2 routing adapter exposing all student REST routes + `GET /v1/live` returning `501` with S3 TODO; exact 8 KB `413 PAYLOAD_TOO_LARGE` body check; secret-free structured request logging.
-- `ExamHttpServer.kt`: Embedded Ktor CIO server enforcing **debug-only plain HTTP** (impossible to start without TLS in release builds; throws `IllegalStateException`).
-- `ExamServerService.kt`: Foreground service declared with `android:foregroundServiceType="specialUse"` + `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` justification, ongoing status notification with `Stop` action, `onTimeout` handler, and graceful stop.
+- `ExamHttpServer.kt`: Direct Ktor `CIOApplicationEngine` host (`CIO.create(...)` + `Application`, bypassing `EmbeddedServer` so Android never instantiates/finalizes `LinuxWatchService` -> fixes `ClosedWatchServiceException`), enforcing **debug-only plain HTTP** (impossible to start without TLS in release builds; throws `IllegalStateException`).
+- `ExamServerService.kt`: Foreground service declared with `android:foregroundServiceType="specialUse"` + `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` justification, off-main-thread Ktor CIO start/stop on `Dispatchers.IO`, ongoing status notification with `Stop` action, `onTimeout` handler, and graceful stop.
 - `LocalNetworkMonitor.kt`: Resolves active Wi-Fi/Ethernet site-local IPv4 address.
 - `HostViewModel.kt` & `HostStatusScreen.kt`: Material 3 status UI (light + dark mode) with `Start Server` / `Stop Server` button, live uptime, address, port, prominent `"NOT SECURE - development only"` banner in debug builds, release TLS-required guard, `POST_NOTIFICATIONS` runtime request on Android 13+, local `/v1/hello` probe button, and honest upcoming-milestone list.
 - Custom adaptive launcher icon generated and placed across all density mipmaps (`.webp` templates removed).
@@ -118,8 +118,8 @@
 | `./gradlew :app:testDebugUnitTest` (S0 baseline) | PASSED | Template tests from cache (`5s`) |
 | `./gradlew :engine:test --rerun-tasks --info` | PASSED | All 3 OpenAPI `x-test-vectors` (`CZPR-PZS3`, `bd67a918...`, Ed25519 signature) + modified receipt rejection + all engine scenario tests passed. |
 | 200-student slow PIN hash benchmark (inside `ExamEngineTest`) | PASSED (measured) | `PBKDF2-HMAC-SHA256`, `iterations=20000`: **1268.84 ms total (6.34 ms/login)** sequentially on container JVM. |
-| `./gradlew :engine:test :app:testDebugUnitTest --rerun-tasks` | PASSED | `:engine:test` + `ExamMakerKtorRoutesTest` (all student HTTP routes, 413 check, release-mode plain HTTP guard, secret-free logs) + `ExampleRobolectricTest` (app name, `specialUse` service manifest type, Compose UI) + `ExampleUnitTest` (`BUILD SUCCESSFUL in 24s`). |
-| `compile_applet` | PASSED | Full Android debug APK compiled (`Build succeeded - the applet is compiled`). |
+| `./gradlew :engine:test :app:testDebugUnitTest --rerun-tasks` | PASSED | `:engine:test` + `ExamMakerKtorRoutesTest` (live `ExamHttpServer` CIO socket `/v1/hello` & `/v1/login` + graceful stop, all student HTTP routes, 413 check, release-mode plain HTTP guard, secret-free logs) + `ExampleRobolectricTest` (app name, `specialUse` service manifest type, Compose UI) + `ExampleUnitTest` (`BUILD SUCCESSFUL in 21s`). |
+| `compile_applet` | PASSED | Full Android debug APK compiled after `ClosedWatchServiceException` fix. |
 
 **Not tested yet:** Real Android device runtime, real Wi-Fi LAN connections, multi-hour foreground service survival, Android API 24 device execution, thermal/battery behavior, 10–200 client load tiers. No student capacity is claimed.
 

@@ -21,9 +21,15 @@ import com.exammaker.engine.ExamEngine
 import com.exammaker.engine.crypto.Ed25519KeyPair
 import com.exammaker.engine.crypto.Pbkdf2HmacSha256PinHasher
 import com.exammaker.engine.persistence.InMemoryExamStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class HostRuntimeState {
   STOPPED,
@@ -95,7 +101,9 @@ object HostController {
 }
 
 class ExamServerService : Service() {
-  private var httpServer: ExamHttpServer? = null
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  @Volatile private var httpServer: ExamHttpServer? = null
+  @Volatile private var isStartingOrRunning = false
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -112,7 +120,8 @@ class ExamServerService : Service() {
   }
 
   private fun startServerForeground() {
-    if (httpServer != null) return
+    if (isStartingOrRunning) return
+    isStartingOrRunning = true
 
     ensureNotificationChannel()
     val lanIp = LocalNetworkMonitor.resolveLocalLanIpv4Address(this)
@@ -138,59 +147,76 @@ class ExamServerService : Service() {
       startForeground(NOTIFICATION_ID, initialNotification)
     }
 
-    try {
-      val server = ExamHttpServer(
-        examEngine = HostController.engine,
-        isDebugBuild = BuildConfig.DEBUG,
-      )
-      server.start(host = "0.0.0.0", port = port)
-      httpServer = server
+    serviceScope.launch {
+      try {
+        val server = withContext(Dispatchers.IO) {
+          ExamHttpServer(
+            examEngine = HostController.engine,
+            isDebugBuild = BuildConfig.DEBUG,
+          ).also {
+            it.start(host = "0.0.0.0", port = port)
+          }
+        }
+        if (!isStartingOrRunning) {
+          withContext(Dispatchers.IO) { server.stopGracefully() }
+          return@launch
+        }
+        httpServer = server
 
-      HostController.updateStatus(
-        ServerStatusSnapshot(
-          state = HostRuntimeState.RUNNING,
-          address = lanIp,
-          port = port,
-          startedAtMs = System.currentTimeMillis(),
-          isDebugBuild = BuildConfig.DEBUG,
-        ),
-      )
-      Log.i(TAG, "ExamMaker server started (debugPlainHttp=${BuildConfig.DEBUG}, port=$port)")
-    } catch (e: Exception) {
-      Log.e(TAG, "Failed to start server: ${e.message}")
-      HostController.updateStatus(
-        ServerStatusSnapshot(
-          state = HostRuntimeState.ERROR,
-          address = lanIp,
-          port = port,
-          isDebugBuild = BuildConfig.DEBUG,
-          errorMessage = e.message ?: "Unable to start server.",
-        ),
-      )
-      stopForeground(STOP_FOREGROUND_REMOVE)
-      stopSelf()
+        HostController.updateStatus(
+          ServerStatusSnapshot(
+            state = HostRuntimeState.RUNNING,
+            address = lanIp,
+            port = port,
+            startedAtMs = System.currentTimeMillis(),
+            isDebugBuild = BuildConfig.DEBUG,
+          ),
+        )
+        Log.i(TAG, "ExamMaker server started (debugPlainHttp=${BuildConfig.DEBUG}, port=$port)")
+      } catch (e: Exception) {
+        isStartingOrRunning = false
+        Log.e(TAG, "Failed to start server: ${e.message}")
+        HostController.updateStatus(
+          ServerStatusSnapshot(
+            state = HostRuntimeState.ERROR,
+            address = lanIp,
+            port = port,
+            isDebugBuild = BuildConfig.DEBUG,
+            errorMessage = e.message ?: "Unable to start server.",
+          ),
+        )
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+      }
     }
   }
 
   private fun stopServerAndService() {
-    HostController.updateStatus(
-      HostController.status.value.copy(state = HostRuntimeState.STOPPING),
-    )
-    httpServer?.stopGracefully()
+    isStartingOrRunning = false
+    val serverToStop = httpServer
     httpServer = null
 
     HostController.updateStatus(
-      ServerStatusSnapshot(
-        state = HostRuntimeState.STOPPED,
-        address = LocalNetworkMonitor.resolveLocalLanIpv4Address(this),
-        port = ExamHttpServer.DEFAULT_DEBUG_HTTP_PORT,
-        startedAtMs = null,
-        isDebugBuild = BuildConfig.DEBUG,
-      ),
+      HostController.status.value.copy(state = HostRuntimeState.STOPPING),
     )
-    Log.i(TAG, "ExamMaker server stopped gracefully.")
-    stopForeground(STOP_FOREGROUND_REMOVE)
-    stopSelf()
+
+    serviceScope.launch {
+      withContext(Dispatchers.IO) {
+        serverToStop?.stopGracefully()
+      }
+      HostController.updateStatus(
+        ServerStatusSnapshot(
+          state = HostRuntimeState.STOPPED,
+          address = LocalNetworkMonitor.resolveLocalLanIpv4Address(this@ExamServerService),
+          port = ExamHttpServer.DEFAULT_DEBUG_HTTP_PORT,
+          startedAtMs = null,
+          isDebugBuild = BuildConfig.DEBUG,
+        ),
+      )
+      Log.i(TAG, "ExamMaker server stopped gracefully.")
+      stopForeground(STOP_FOREGROUND_REMOVE)
+      stopSelf()
+    }
   }
 
   override fun onTimeout(startId: Int, fgsType: Int) {
@@ -199,8 +225,13 @@ class ExamServerService : Service() {
   }
 
   override fun onDestroy() {
-    httpServer?.stopGracefully()
+    isStartingOrRunning = false
+    val serverToStop = httpServer
     httpServer = null
+    if (serverToStop != null) {
+      Thread { serverToStop.stopGracefully() }.start()
+    }
+    serviceScope.cancel()
     if (HostController.status.value.state == HostRuntimeState.RUNNING) {
       HostController.updateStatus(
         ServerStatusSnapshot(

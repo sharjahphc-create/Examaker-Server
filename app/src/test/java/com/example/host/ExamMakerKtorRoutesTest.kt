@@ -133,6 +133,47 @@ class ExamMakerKtorRoutesTest {
   }
 
   @Test
+  fun `debug ExamHttpServer starts over CIO, serves hello and login, and stops gracefully`() {
+    val logs = mutableListOf<String>()
+    val (engine, _) = setupEngine(logs)
+    val port = java.net.ServerSocket(0).use { it.localPort }
+    val server = ExamHttpServer(
+      examEngine = engine,
+      isDebugBuild = true,
+      logger = { logs.add(it) },
+    )
+    try {
+      server.start(host = "127.0.0.1", port = port)
+      val conn = (java.net.URL("http://127.0.0.1:$port/v1/hello").openConnection() as java.net.HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 3000
+        readTimeout = 3000
+      }
+      assertEquals(200, conn.responseCode)
+      val body = conn.inputStream.bufferedReader().use { it.readText() }
+      conn.disconnect()
+      assertTrue(body.contains("\"apiVersion\":1"))
+
+      val loginConn = (java.net.URL("http://127.0.0.1:$port/v1/login").openConnection() as java.net.HttpURLConnection).apply {
+        requestMethod = "POST"
+        doOutput = true
+        setRequestProperty("Content-Type", "application/json")
+        connectTimeout = 3000
+        readTimeout = 3000
+        outputStream.use {
+          it.write("""{"joinCode":"K7M2QX","studentId":"S1001","pin":"482915","clientApiVersion":1}""".toByteArray())
+        }
+      }
+      assertEquals(200, loginConn.responseCode)
+      val loginBody = loginConn.inputStream.bufferedReader().use { it.readText() }
+      loginConn.disconnect()
+      assertTrue(loginBody.contains("\"sessionToken\""))
+    } finally {
+      server.stopGracefully()
+    }
+  }
+
+  @Test
   fun `full student HTTP lifecycle matches openapi contract and logs no secrets`() = testApplication {
     val logs = mutableListOf<String>()
     val (engine, _) = setupEngine(logs)
