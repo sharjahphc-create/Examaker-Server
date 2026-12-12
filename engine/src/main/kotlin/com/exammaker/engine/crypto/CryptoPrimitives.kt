@@ -1,0 +1,350 @@
+package com.exammaker.engine.crypto
+
+import com.exammaker.engine.model.AnswerPayload
+import com.exammaker.engine.model.Receipt
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
+import net.i2p.crypto.eddsa.EdDSAEngine
+import net.i2p.crypto.eddsa.EdDSAPrivateKey
+import net.i2p.crypto.eddsa.EdDSAPublicKey
+import net.i2p.crypto.eddsa.spec.EdDSANamedCurveTable
+import net.i2p.crypto.eddsa.spec.EdDSAPrivateKeySpec
+import net.i2p.crypto.eddsa.spec.EdDSAPublicKeySpec
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+object Sha256 {
+  fun hashBytes(input: ByteArray): ByteArray =
+    MessageDigest.getInstance("SHA-256").digest(input)
+
+  fun hashHex(input: ByteArray): String =
+    hashBytes(input).toLowerHex()
+
+  fun hashUtf8Hex(input: String): String =
+    hashHex(input.toByteArray(Charsets.UTF_8))
+}
+
+fun ByteArray.toLowerHex(): String =
+  joinToString(separator = "") { "%02x".format(it.toInt() and 0xFF) }
+
+fun String.hexToBytes(): ByteArray {
+  require(length % 2 == 0) { "Hex string must have even length" }
+  return ByteArray(length / 2) { i ->
+    substring(i * 2, i * 2 + 2).toInt(16).toByte()
+  }
+}
+
+object Base32 {
+  private const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+  fun encode(bytes: ByteArray): String {
+    if (bytes.isEmpty()) return ""
+    val out = StringBuilder((bytes.size * 8 + 4) / 5)
+    var buffer = 0
+    var bitsLeft = 0
+    for (b in bytes) {
+      buffer = (buffer shl 8) or (b.toInt() and 0xFF)
+      bitsLeft += 8
+      while (bitsLeft >= 5) {
+        out.append(ALPHABET[(buffer shr (bitsLeft - 5)) and 0x1F])
+        bitsLeft -= 5
+      }
+    }
+    if (bitsLeft > 0) {
+      out.append(ALPHABET[(buffer shl (5 - bitsLeft)) and 0x1F])
+    }
+    return out.toString()
+  }
+}
+
+/**
+ * Typed-address verification code (`DECISIONS.md` Q3, `api/openapi.yaml` x-test-vectors):
+ * First 40 bits of SHA-256("exammaker-verify-v1" || joinCode || fpLowerHex), encoded as
+ * 8 Base32 chars formatted as XXXX-XXXX.
+ */
+object VerificationCode {
+  private const val PREFIX = "exammaker-verify-v1"
+
+  fun compute(joinCode: String, fingerprintHex: String): String {
+    val normalizedFp = fingerprintHex.trim().lowercase()
+    require(normalizedFp.length == 64) { "SPKI SHA-256 fingerprint must be 64 hex chars" }
+    val digest = Sha256.hashBytes("$PREFIX$joinCode$normalizedFp".toByteArray(Charsets.UTF_8))
+    val first40Bits = digest.copyOfRange(0, 5)
+    val base32 = Base32.encode(first40Bits)
+    return "${base32.substring(0, 4)}-${base32.substring(4, 8)}"
+  }
+}
+
+/**
+ * Canonical JSON serialization for answers hash (`api/openapi.yaml` x-test-vectors.answersHash).
+ */
+object CanonicalJson {
+  val wireJson: Json = Json {
+    classDiscriminator = "type"
+    encodeDefaults = false
+    ignoreUnknownKeys = false
+    explicitNulls = false
+  }
+
+  fun canonicalizePayload(payload: AnswerPayload): String {
+    val element = wireJson.encodeToJsonElement(AnswerPayload.serializer(), payload)
+    return canonicalizeElement(element)
+  }
+
+  fun canonicalizeElement(element: JsonElement): String =
+    when (element) {
+      is JsonObject -> {
+        element.entries
+          .sortedBy { it.key }
+          .joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) ->
+            "${Json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(k))}:${canonicalizeElement(v)}"
+          }
+      }
+      is JsonArray -> {
+        element.joinToString(prefix = "[", postfix = "]", separator = ",") {
+          canonicalizeElement(it)
+        }
+      }
+      is JsonPrimitive -> Json.encodeToString(JsonPrimitive.serializer(), element)
+    }
+
+  fun computeAnswersSha256Hex(acceptedAnswers: Map<String, AnswerPayload>): String {
+    val sb = StringBuilder()
+    acceptedAnswers.entries
+      .filter { it.value.cleared != true }
+      .sortedBy { it.key }
+      .forEach { (questionId, payload) ->
+        sb.append(questionId)
+        sb.append('\t')
+        sb.append(canonicalizePayload(payload))
+        sb.append('\n')
+      }
+    return Sha256.hashUtf8Hex(sb.toString())
+  }
+}
+
+/**
+ * Ed25519 key pair and signer using pure-Java `net.i2p.crypto:eddsa` (zero Android imports,
+ * works identically on JVM 11+ and Android API 24+).
+ */
+class Ed25519KeyPair private constructor(
+  private val privateKey: EdDSAPrivateKey,
+  private val publicKey: EdDSAPublicKey,
+) {
+  fun publicKeyBytes(): ByteArray = publicKey.abyte.copyOf()
+
+  fun publicKeyBase64Url(): String =
+    Base64.getUrlEncoder().withoutPadding().encodeToString(publicKeyBytes())
+
+  fun signUtf8(message: String): String {
+    val engine = EdDSAEngine(MessageDigest.getInstance(CURVE_SPEC.hashAlgorithm))
+    engine.initSign(privateKey)
+    engine.update(message.toByteArray(Charsets.UTF_8))
+    val signature = engine.sign()
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(signature)
+  }
+
+  companion object {
+    private val CURVE_SPEC = EdDSANamedCurveTable.getByName("Ed25519")
+
+    fun fromSeed(seed32: ByteArray): Ed25519KeyPair {
+      require(seed32.size == 32) { "Ed25519 seed must be exactly 32 bytes" }
+      val privSpec = EdDSAPrivateKeySpec(seed32, CURVE_SPEC)
+      val pubSpec = EdDSAPublicKeySpec(privSpec.a, CURVE_SPEC)
+      return Ed25519KeyPair(EdDSAPrivateKey(privSpec), EdDSAPublicKey(pubSpec))
+    }
+
+    fun generateRandom(secureRandom: SecureRandom = SecureRandom()): Ed25519KeyPair {
+      val seed = ByteArray(32)
+      secureRandom.nextBytes(seed)
+      return fromSeed(seed)
+    }
+
+    fun verifyUtf8(
+      publicKeyBase64Url: String,
+      message: String,
+      signatureBase64Url: String,
+    ): Boolean {
+      return try {
+        val pubBytes = Base64.getUrlDecoder().decode(publicKeyBase64Url)
+        val sigBytes = Base64.getUrlDecoder().decode(signatureBase64Url)
+        if (pubBytes.size != 32 || sigBytes.size != 64) return false
+        val pubKey = EdDSAPublicKey(EdDSAPublicKeySpec(pubBytes, CURVE_SPEC))
+        val engine = EdDSAEngine(MessageDigest.getInstance(CURVE_SPEC.hashAlgorithm))
+        engine.initVerify(pubKey)
+        engine.update(message.toByteArray(Charsets.UTF_8))
+        engine.verify(sigBytes)
+      } catch (_: Exception) {
+        false
+      }
+    }
+  }
+}
+
+object ReceiptSigner {
+  fun canonicalSignedString(
+    receiptId: String,
+    examId: String,
+    studentId: String,
+    submissionId: String,
+    serverTimestampMs: Long,
+    answersSha256Hex: String,
+  ): String =
+    listOf(
+      Receipt.RECEIPT_VERSION,
+      receiptId,
+      examId,
+      studentId,
+      submissionId,
+      serverTimestampMs.toString(),
+      answersSha256Hex,
+    ).joinToString(separator = "\n")
+
+  fun canonicalSignedString(receipt: Receipt): String =
+    canonicalSignedString(
+      receiptId = receipt.receiptId,
+      examId = receipt.examId,
+      studentId = receipt.studentId,
+      submissionId = receipt.submissionId,
+      serverTimestampMs = receipt.serverTimestampMs,
+      answersSha256Hex = receipt.answersSha256Hex,
+    )
+
+  fun signReceipt(
+    keyPair: Ed25519KeyPair,
+    receiptId: String,
+    examId: String,
+    studentId: String,
+    submissionId: String,
+    serverTimestampMs: Long,
+    answersSha256Hex: String,
+    serverFinalized: Boolean,
+  ): Receipt {
+    val payload = canonicalSignedString(
+      receiptId = receiptId,
+      examId = examId,
+      studentId = studentId,
+      submissionId = submissionId,
+      serverTimestampMs = serverTimestampMs,
+      answersSha256Hex = answersSha256Hex,
+    )
+    val signature = keyPair.signUtf8(payload)
+    return Receipt(
+      receiptVersion = Receipt.RECEIPT_VERSION,
+      receiptId = receiptId,
+      examId = examId,
+      studentId = studentId,
+      submissionId = submissionId,
+      serverTimestampMs = serverTimestampMs,
+      answersSha256Hex = answersSha256Hex,
+      serverFinalized = serverFinalized,
+      signatureAlgorithm = Receipt.SIGNATURE_ALGORITHM,
+      signature = signature,
+    )
+  }
+
+  fun verifyReceipt(receipt: Receipt, publicKeyBase64Url: String): Boolean {
+    if (receipt.receiptVersion != Receipt.RECEIPT_VERSION) return false
+    if (receipt.signatureAlgorithm != Receipt.SIGNATURE_ALGORITHM) return false
+    val payload = canonicalSignedString(receipt)
+    return Ed25519KeyPair.verifyUtf8(
+      publicKeyBase64Url = publicKeyBase64Url,
+      message = payload,
+      signatureBase64Url = receipt.signature,
+    )
+  }
+}
+
+interface PinHasher {
+  fun newSaltHex(): String
+  fun hashPin(pin: String, saltHex: String): String
+  fun verifyPin(pin: String, saltHex: String, expectedHashHex: String): Boolean
+}
+
+/**
+ * Pure-JVM RFC 2898 PBKDF2-HMAC-SHA256 implemented over `javax.crypto.Mac("HmacSHA256")`.
+ * Unlike `SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")` (which requires Android API 26+),
+ * `HmacSHA256` works identically on JVM 11+ and Android API 24+.
+ */
+class Pbkdf2HmacSha256PinHasher(
+  val iterations: Int = 20_000,
+  private val keyLengthBytes: Int = 32,
+  private val secureRandom: SecureRandom = SecureRandom(),
+) : PinHasher {
+  init {
+    require(iterations >= 1_000) { "PIN hash iterations must be >= 1000" }
+  }
+
+  override fun newSaltHex(): String {
+    val salt = ByteArray(16)
+    secureRandom.nextBytes(salt)
+    return salt.toLowerHex()
+  }
+
+  override fun hashPin(pin: String, saltHex: String): String {
+    val derived = pbkdf2(
+      password = pin.toByteArray(Charsets.UTF_8),
+      salt = saltHex.hexToBytes(),
+      iterations = iterations,
+      dkLen = keyLengthBytes,
+    )
+    return derived.toLowerHex()
+  }
+
+  override fun verifyPin(pin: String, saltHex: String, expectedHashHex: String): Boolean {
+    val actual = hashPin(pin, saltHex).hexToBytes()
+    val expected = try {
+      expectedHashHex.hexToBytes()
+    } catch (_: IllegalArgumentException) {
+      return false
+    }
+    return MessageDigest.isEqual(actual, expected)
+  }
+
+  private fun pbkdf2(password: ByteArray, salt: ByteArray, iterations: Int, dkLen: Int): ByteArray {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(password, "HmacSHA256"))
+    val hLen = mac.macLength
+    val blockCount = (dkLen + hLen - 1) / hLen
+    val dk = ByteArray(blockCount * hLen)
+    val intBuf = ByteArray(4)
+
+    for (blockIndex in 1..blockCount) {
+      intBuf[0] = (blockIndex ushr 24).toByte()
+      intBuf[1] = (blockIndex ushr 16).toByte()
+      intBuf[2] = (blockIndex ushr 8).toByte()
+      intBuf[3] = blockIndex.toByte()
+
+      mac.update(salt)
+      mac.update(intBuf)
+      var u = mac.doFinal()
+      val t = u.copyOf()
+
+      for (iter in 2..iterations) {
+        u = mac.doFinal(u)
+        for (i in t.indices) {
+          t[i] = (t[i].toInt() xor u[i].toInt()).toByte()
+        }
+      }
+      System.arraycopy(t, 0, dk, (blockIndex - 1) * hLen, hLen)
+    }
+    return dk.copyOfRange(0, dkLen)
+  }
+}
+
+object TokenGenerator {
+  fun generateRandomToken(secureRandom: SecureRandom = SecureRandom()): String {
+    val bytes = ByteArray(32)
+    secureRandom.nextBytes(bytes)
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+  }
+
+  fun hashTokenHex(rawToken: String): String = Sha256.hashUtf8Hex(rawToken)
+}

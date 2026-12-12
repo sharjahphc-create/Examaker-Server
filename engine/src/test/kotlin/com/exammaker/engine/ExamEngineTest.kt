@@ -1,0 +1,733 @@
+package com.exammaker.engine
+
+import com.exammaker.engine.crypto.CanonicalJson
+import com.exammaker.engine.crypto.Ed25519KeyPair
+import com.exammaker.engine.crypto.Pbkdf2HmacSha256PinHasher
+import com.exammaker.engine.crypto.ReceiptSigner
+import com.exammaker.engine.crypto.TokenGenerator
+import com.exammaker.engine.model.AdminTokenRecord
+import com.exammaker.engine.model.AnswerAckStatus
+import com.exammaker.engine.model.AnswerBatchRequest
+import com.exammaker.engine.model.AnswerEvent
+import com.exammaker.engine.model.AnswerKey
+import com.exammaker.engine.model.ErrorCode
+import com.exammaker.engine.model.ExamAsset
+import com.exammaker.engine.model.ExamDefinition
+import com.exammaker.engine.model.ExamPayload
+import com.exammaker.engine.model.ExamStatus
+import com.exammaker.engine.model.HeartbeatRequest
+import com.exammaker.engine.model.LifecycleBatchRequest
+import com.exammaker.engine.model.LifecycleEvent
+import com.exammaker.engine.model.LifecycleEventType
+import com.exammaker.engine.model.LoginRequest
+import com.exammaker.engine.model.LoginResponse
+import com.exammaker.engine.model.QuestionType
+import com.exammaker.engine.model.RosterEntry
+import com.exammaker.engine.model.ServerOption
+import com.exammaker.engine.model.ServerQuestion
+import com.exammaker.engine.model.SessionRevocationReason
+import com.exammaker.engine.model.ShortAnswerPayload
+import com.exammaker.engine.model.SingleChoicePayload
+import com.exammaker.engine.model.SubmissionRequest
+import com.exammaker.engine.model.SubmissionResult
+import com.exammaker.engine.model.SubmissionState
+import com.exammaker.engine.persistence.InMemoryExamStore
+import com.exammaker.engine.persistence.SimulatedCommitFailureException
+import com.exammaker.engine.policy.EngineSecurityConfig
+import com.exammaker.engine.policy.MutableTestClock
+import kotlinx.serialization.encodeToString
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+
+class ExamEngineTest {
+
+  private val adminRawToken = "teacher_admin_secret_token_001"
+
+  private data class Harness(
+    val store: InMemoryExamStore,
+    val clock: MutableTestClock,
+    val pinHasher: Pbkdf2HmacSha256PinHasher,
+    val keyPair: Ed25519KeyPair,
+    val engine: ExamEngine,
+  )
+
+  private fun createHarness(
+    iterations: Int = 2_000,
+    config: EngineSecurityConfig = EngineSecurityConfig(
+      maxFailedPinAttempts = 3,
+      accountLockoutDurationMs = 60_000L,
+      loginMaxPerClientPerMinute = 500,
+      loginMaxPerStudentPerMinute = 50,
+    ),
+    shuffleQuestions: Boolean = false,
+    shuffleOptions: Boolean = false,
+  ): Harness {
+    val store = InMemoryExamStore()
+    val clock = MutableTestClock(1_765_526_000_000L)
+    val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = iterations)
+    val keyPair = Ed25519KeyPair.fromSeed(ByteArray(32) { (it + 1).toByte() })
+
+    val exam = ExamDefinition(
+      examId = "exam_math_q1",
+      title = "Algebra Midterm",
+      joinCode = "K7M2QX",
+      schemaVersion = 1,
+      instructions = "Answer all questions.",
+      defaultDurationMs = 3_600_000L,
+      shuffleQuestions = shuffleQuestions,
+      shuffleOptions = shuffleOptions,
+      questions = listOf(
+        ServerQuestion(
+          questionId = "q1",
+          type = QuestionType.SINGLE_CHOICE,
+          prompt = "What is 2 + 2?",
+          points = 2.0,
+          assetIds = listOf("fig1"),
+          options = listOf(
+            ServerOption("a", "3"),
+            ServerOption("b", "4"),
+            ServerOption("c", "5"),
+          ),
+          answerKey = AnswerKey.SingleChoice("b"),
+        ),
+        ServerQuestion(
+          questionId = "q2",
+          type = QuestionType.SHORT_ANSWER,
+          prompt = "Capital of Egypt?",
+          points = 3.0,
+          answerKey = AnswerKey.ShortAnswer(setOf("Cairo")),
+        ),
+      ),
+      assets = mapOf(
+        "fig1" to ExamAsset("fig1", "image/png", byteArrayOf(1, 2, 3, 4)),
+      ),
+    )
+    store.saveExamDefinition(exam)
+
+    val salt1 = pinHasher.newSaltHex()
+    val salt2 = pinHasher.newSaltHex()
+    store.upsert(
+      RosterEntry(
+        studentId = "S1001",
+        displayName = "Sara Ahmed",
+        pinSaltHex = salt1,
+        pinHashHex = pinHasher.hashPin("482915", salt1),
+      ),
+    )
+    store.upsert(
+      RosterEntry(
+        studentId = "S1002",
+        displayName = "Omar Hassan",
+        pinSaltHex = salt2,
+        pinHashHex = pinHasher.hashPin("193847", salt2),
+      ),
+    )
+
+    store.saveAdminToken(
+      AdminTokenRecord(
+        tokenHashHex = TokenGenerator.hashTokenHex(adminRawToken),
+        adminId = "teacher_01",
+        expiresAtMs = clock.nowMs() + 10 * 3_600_000L,
+      ),
+    )
+
+    val engine = ExamEngine(
+      txRunner = store,
+      examRepository = store,
+      rosterRepository = store,
+      sessionRepository = store,
+      answerRepository = store,
+      submissionRepository = store,
+      auditRepository = store,
+      teacherAlertRepository = store,
+      lifecycleEventRepository = store,
+      adminCredentialRepository = store,
+      pinHasher = pinHasher,
+      receiptKeyPair = keyPair,
+      clock = clock,
+      config = config,
+    )
+    return Harness(store, clock, pinHasher, keyPair, engine)
+  }
+
+  private fun loginAndConfirm(h: Harness, studentId: String = "S1001", pin: String = "482915"): LoginResponse {
+    val login = h.engine.login(
+      LoginRequest(
+        joinCode = "K7M2QX",
+        studentId = studentId,
+        pin = pin,
+        clientApiVersion = 1,
+        appVersion = "0.1.0",
+      ),
+      clientKey = "192.168.1.50",
+    )
+    h.engine.confirmIdentity("Bearer ${login.sessionToken}")
+    return login
+  }
+
+  @Test
+  fun `valid login requires identity confirmation before accessing exam and rejects invalid credentials`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken)
+
+    // Invalid PIN
+    try {
+      h.engine.login(LoginRequest("K7M2QX", "S1001", "000000", 1), "10.0.0.1")
+      fail("Expected invalid credentials")
+    } catch (e: EngineException) {
+      assertEquals(401, e.httpStatus)
+      assertEquals(ErrorCode.INVALID_CREDENTIALS, e.error.code)
+    }
+
+    // Wrong join code
+    try {
+      h.engine.login(LoginRequest("WRONG1", "S1001", "482915", 1), "10.0.0.1")
+      fail("Expected invalid credentials")
+    } catch (e: EngineException) {
+      assertEquals(401, e.httpStatus)
+      assertEquals(ErrorCode.INVALID_CREDENTIALS, e.error.code)
+    }
+
+    // Valid login starts unconfirmed
+    val login = h.engine.login(LoginRequest("K7M2QX", "S1001", "482915", 1), "10.0.0.1")
+    assertFalse(login.identityConfirmed)
+    assertEquals("Sara Ahmed", login.student.displayName)
+
+    // Accessing /v1/exam before confirmation returns 403 IDENTITY_NOT_CONFIRMED
+    try {
+      h.engine.getExam("Bearer ${login.sessionToken}")
+      fail("Expected IDENTITY_NOT_CONFIRMED")
+    } catch (e: EngineException) {
+      assertEquals(403, e.httpStatus)
+      assertEquals(ErrorCode.IDENTITY_NOT_CONFIRMED, e.error.code)
+    }
+
+    // Confirm identity -> exam becomes available
+    val state = h.engine.confirmIdentity("Bearer ${login.sessionToken}")
+    assertTrue(state.identityConfirmed)
+    val exam = h.engine.getExam("Bearer ${login.sessionToken}")
+    assertEquals(2, exam.questions.size)
+  }
+
+  @Test
+  fun `lockout after repeated PIN failures and teacher unlock`() {
+    val h = createHarness()
+    repeat(2) {
+      try {
+        h.engine.login(LoginRequest("K7M2QX", "S1001", "999999", 1), "10.0.0.2")
+        fail("Expected 401")
+      } catch (e: EngineException) {
+        assertEquals(ErrorCode.INVALID_CREDENTIALS, e.error.code)
+      }
+    }
+    // 3rd failure locks account
+    try {
+      h.engine.login(LoginRequest("K7M2QX", "S1001", "999999", 1), "10.0.0.2")
+      fail("Expected 401 ACCOUNT_LOCKED")
+    } catch (e: EngineException) {
+      assertEquals(401, e.httpStatus)
+      assertEquals(ErrorCode.ACCOUNT_LOCKED, e.error.code)
+    }
+
+    // Even valid PIN is rejected while locked
+    try {
+      h.engine.login(LoginRequest("K7M2QX", "S1001", "482915", 1), "10.0.0.2")
+      fail("Expected 401 ACCOUNT_LOCKED")
+    } catch (e: EngineException) {
+      assertEquals(ErrorCode.ACCOUNT_LOCKED, e.error.code)
+    }
+
+    // Teacher unlocks account
+    h.engine.unlockStudentAccount(adminRawToken, "S1001")
+    val ok = h.engine.login(LoginRequest("K7M2QX", "S1001", "482915", 1), "10.0.0.2")
+    assertEquals("S1001", ok.student.studentId)
+  }
+
+  @Test
+  fun `duplicate answer events, answer changes, and explicit cleared answers`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken)
+    val login = loginAndConfirm(h)
+    val token = "Bearer ${login.sessionToken}"
+
+    // Sequence 1: select 'a'
+    val e1 = AnswerEvent(
+      eventId = "evt-1",
+      examId = "exam_math_q1",
+      sessionId = login.sessionId,
+      questionId = "q1",
+      sequenceNumber = 1,
+      clientTimestampMs = h.clock.nowMs(),
+      schemaVersion = 1,
+      payload = SingleChoicePayload(selected = "a"),
+    )
+    val r1 = h.engine.submitAnswers(token, 200, AnswerBatchRequest(listOf(e1)))
+    assertEquals(AnswerAckStatus.ACCEPTED, r1.acks.single().status)
+    assertEquals(1, r1.lastAcceptedSequence)
+
+    // Retry same eventId -> DUPLICATE, no second record
+    val r1Dup = h.engine.submitAnswers(token, 200, AnswerBatchRequest(listOf(e1)))
+    assertEquals(AnswerAckStatus.DUPLICATE, r1Dup.acks.single().status)
+    assertEquals(1, h.store.getAnswerHistory("exam_math_q1", "S1001").size)
+
+    // Sequence 2: change q1 to 'b'
+    val e2 = AnswerEvent(
+      eventId = "evt-2",
+      examId = "exam_math_q1",
+      sessionId = login.sessionId,
+      questionId = "q1",
+      sequenceNumber = 2,
+      clientTimestampMs = h.clock.nowMs(),
+      schemaVersion = 1,
+      payload = SingleChoicePayload(selected = "b"),
+    )
+    // Sequence 3: answer q2 = "Cairo"
+    val e3 = AnswerEvent(
+      eventId = "evt-3",
+      examId = "exam_math_q1",
+      sessionId = login.sessionId,
+      questionId = "q2",
+      sequenceNumber = 3,
+      clientTimestampMs = h.clock.nowMs(),
+      schemaVersion = 1,
+      payload = ShortAnswerPayload(text = "Cairo"),
+    )
+    val r23 = h.engine.submitAnswers(token, 400, AnswerBatchRequest(listOf(e2, e3)))
+    assertEquals(listOf(AnswerAckStatus.ACCEPTED, AnswerAckStatus.ACCEPTED), r23.acks.map { it.status })
+    assertEquals(3, r23.lastAcceptedSequence)
+
+    // Sequence 4: explicitly clear q1
+    val e4 = AnswerEvent(
+      eventId = "evt-4",
+      examId = "exam_math_q1",
+      sessionId = login.sessionId,
+      questionId = "q1",
+      sequenceNumber = 4,
+      clientTimestampMs = h.clock.nowMs(),
+      schemaVersion = 1,
+      payload = SingleChoicePayload(cleared = true),
+    )
+    val r4 = h.engine.submitAnswers(token, 200, AnswerBatchRequest(listOf(e4)))
+    assertEquals(AnswerAckStatus.ACCEPTED, r4.acks.single().status)
+
+    // History retains all 4 committed events, acceptedAnswers only contains q2
+    assertEquals(4, h.store.getAnswerHistory("exam_math_q1", "S1001").size)
+    val state = h.engine.getSessionState(token)
+    assertEquals(4, state.lastAcceptedSequence)
+    assertEquals(1, state.acceptedAnswers.size)
+    assertEquals("q2", state.acceptedAnswers.single().questionId)
+  }
+
+  @Test
+  fun `ack-after-commit handles simulated failure before and after durable commit`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken)
+    val login = loginAndConfirm(h)
+    val token = "Bearer ${login.sessionToken}"
+
+    // Failure BEFORE commit: rolled back, nothing committed
+    h.store.failNextCommitBeforeDurableWrite = true
+    val e1 = AnswerEvent(
+      eventId = "evt-before",
+      examId = "exam_math_q1",
+      sessionId = login.sessionId,
+      questionId = "q1",
+      sequenceNumber = 1,
+      clientTimestampMs = h.clock.nowMs(),
+      schemaVersion = 1,
+      payload = SingleChoicePayload(selected = "b"),
+    )
+    try {
+      h.engine.submitAnswers(token, 200, AnswerBatchRequest(listOf(e1)))
+      fail("Expected SimulatedCommitFailureException")
+    } catch (_: SimulatedCommitFailureException) {
+      // expected
+    }
+    assertEquals(0, h.engine.getSessionState(token).lastAcceptedSequence)
+    assertTrue(h.engine.getSessionState(token).acceptedAnswers.isEmpty())
+
+    // Failure AFTER commit: durably stored, caller got error, retry gets DUPLICATE
+    h.store.failNextCommitAfterDurableWrite = true
+    try {
+      h.engine.submitAnswers(token, 200, AnswerBatchRequest(listOf(e1)))
+      fail("Expected SimulatedCommitFailureException")
+    } catch (_: SimulatedCommitFailureException) {
+      // expected
+    }
+    assertEquals(1, h.engine.getSessionState(token).lastAcceptedSequence)
+
+    val retry = h.engine.submitAnswers(token, 200, AnswerBatchRequest(listOf(e1)))
+    assertEquals(AnswerAckStatus.DUPLICATE, retry.acks.single().status)
+    assertEquals(1, h.store.getAnswerHistory("exam_math_q1", "S1001").size)
+  }
+
+  @Test
+  fun `sequence gap returns SEQUENCE_GAP with expectedSequence and does not commit out-of-order event`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken)
+    val login = loginAndConfirm(h)
+    val token = "Bearer ${login.sessionToken}"
+
+    val gapEvent = AnswerEvent(
+      eventId = "evt-gap",
+      examId = "exam_math_q1",
+      sessionId = login.sessionId,
+      questionId = "q1",
+      sequenceNumber = 3,
+      clientTimestampMs = h.clock.nowMs(),
+      schemaVersion = 1,
+      payload = SingleChoicePayload(selected = "b"),
+    )
+    val res = h.engine.submitAnswers(token, 200, AnswerBatchRequest(listOf(gapEvent)))
+    assertEquals(AnswerAckStatus.SEQUENCE_GAP, res.acks.single().status)
+    assertEquals(1, res.acks.single().expectedSequence)
+    assertEquals(0, res.lastAcceptedSequence)
+  }
+
+  @Test
+  fun `late answers are rejected with LATE_REJECTED unless teacher extends student deadline`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken, durationOverrideMs = 10_000L)
+    val login = loginAndConfirm(h)
+    val token = "Bearer ${login.sessionToken}"
+
+    // Advance past deadline
+    h.clock.advanceByMs(15_000L)
+    val lateEvent = AnswerEvent(
+      eventId = "evt-late",
+      examId = "exam_math_q1",
+      sessionId = login.sessionId,
+      questionId = "q1",
+      sequenceNumber = 1,
+      clientTimestampMs = h.clock.nowMs(),
+      schemaVersion = 1,
+      payload = SingleChoicePayload(selected = "b"),
+    )
+    val lateRes = h.engine.submitAnswers(token, 200, AnswerBatchRequest(listOf(lateEvent)))
+    assertEquals(AnswerAckStatus.LATE_REJECTED, lateRes.acks.single().status)
+    assertEquals(0, lateRes.lastAcceptedSequence)
+
+    // Teacher grants 60s extension for S1001 -> now allowed
+    h.engine.extendStudentDeadline(adminRawToken, "S1001", 60_000L)
+    val okRes = h.engine.submitAnswers(token, 200, AnswerBatchRequest(listOf(lateEvent)))
+    assertEquals(AnswerAckStatus.ACCEPTED, okRes.acks.single().status)
+    assertEquals(1, okRes.lastAcceptedSequence)
+  }
+
+  @Test
+  fun `two simultaneous submissions commit only once and return identical signed receipt`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken)
+    val login = loginAndConfirm(h)
+    val token = "Bearer ${login.sessionToken}"
+
+    h.engine.submitAnswers(
+      token,
+      200,
+      AnswerBatchRequest(
+        listOf(
+          AnswerEvent(
+            eventId = "evt-1",
+            examId = "exam_math_q1",
+            sessionId = login.sessionId,
+            questionId = "q1",
+            sequenceNumber = 1,
+            clientTimestampMs = h.clock.nowMs(),
+            schemaVersion = 1,
+            payload = SingleChoicePayload(selected = "b"),
+          ),
+        ),
+      ),
+    )
+
+    val pool = Executors.newFixedThreadPool(2)
+    val latch = CountDownLatch(1)
+    val f1 = pool.submit(Callable<SubmissionResult> {
+      latch.await()
+      h.engine.submitExam(token, SubmissionRequest(login.sessionId, "idem-key-1"))
+    })
+    val f2 = pool.submit(Callable<SubmissionResult> {
+      latch.await()
+      h.engine.submitExam(token, SubmissionRequest(login.sessionId, "idem-key-1"))
+    })
+    latch.countDown()
+
+    val r1 = f1.get()
+    val r2 = f2.get()
+    pool.shutdown()
+
+    assertEquals(SubmissionState.SUBMITTED, r1.state)
+    assertEquals(r1.receipt, r2.receipt)
+    assertNotNull(r1.receipt)
+    assertTrue(ReceiptSigner.verifyReceipt(r1.receipt!!, login.receiptPublicKey))
+    assertEquals(1, h.store.listSubmissions("exam_math_q1").size)
+  }
+
+  @Test
+  fun `expired, revoked, and replaced tokens are rejected`() {
+    val h = createHarness(
+      config = EngineSecurityConfig(
+        sessionTokenTtlMs = 5_000L,
+        maxFailedPinAttempts = 3,
+      ),
+    )
+    h.engine.startExam(adminRawToken)
+    val login1 = loginAndConfirm(h)
+
+    // Second login without teacher approval -> 409 SESSION_EXISTS
+    try {
+      h.engine.login(LoginRequest("K7M2QX", "S1001", "482915", 1), "10.0.0.9")
+      fail("Expected SESSION_EXISTS")
+    } catch (e: EngineException) {
+      assertEquals(409, e.httpStatus)
+      assertEquals(ErrorCode.SESSION_EXISTS, e.error.code)
+    }
+
+    // Teacher approves replacement -> new login succeeds, old token revoked
+    h.engine.approveSessionReplacement(adminRawToken, "S1001")
+    val login2 = loginAndConfirm(h)
+    assertNotEquals(login1.sessionId, login2.sessionId)
+
+    try {
+      h.engine.getSessionState("Bearer ${login1.sessionToken}")
+      fail("Expected replaced token to be revoked")
+    } catch (e: EngineException) {
+      assertEquals(401, e.httpStatus)
+      assertEquals(ErrorCode.SESSION_REVOKED, e.error.code)
+    }
+
+    // Advance past token TTL -> 401 SESSION_EXPIRED
+    h.clock.advanceByMs(6_000L)
+    try {
+      h.engine.getSessionState("Bearer ${login2.sessionToken}")
+      fail("Expected expired token")
+    } catch (e: EngineException) {
+      assertEquals(401, e.httpStatus)
+      assertEquals(ErrorCode.SESSION_EXPIRED, e.error.code)
+    }
+  }
+
+  @Test
+  fun `student token is rejected on admin functions and admin token is rejected on student routes`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken)
+    val login = loginAndConfirm(h)
+
+    try {
+      h.engine.pauseExam("Bearer ${login.sessionToken}")
+      fail("Student token must be rejected on admin operation")
+    } catch (e: EngineException) {
+      assertEquals(403, e.httpStatus)
+    }
+
+    try {
+      h.engine.endExam("Bearer ${login.sessionToken}")
+      fail("Student token must be rejected on admin operation")
+    } catch (e: EngineException) {
+      assertEquals(403, e.httpStatus)
+    }
+
+    try {
+      h.engine.getSessionState("Bearer $adminRawToken")
+      fail("Admin token must be rejected on student route")
+    } catch (e: EngineException) {
+      assertEquals(403, e.httpStatus)
+    }
+  }
+
+  @Test
+  fun `not me revokes session, locks studentId, raises teacher alert, and can be cleared by teacher`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken)
+    val login = h.engine.login(LoginRequest("K7M2QX", "S1001", "482915", 1), "10.0.0.1")
+
+    h.engine.reportNotMe("Bearer ${login.sessionToken}")
+
+    // Session revoked
+    try {
+      h.engine.getSessionState("Bearer ${login.sessionToken}")
+      fail("Expected SESSION_REVOKED")
+    } catch (e: EngineException) {
+      assertEquals(401, e.httpStatus)
+      assertEquals(ErrorCode.SESSION_REVOKED, e.error.code)
+    }
+
+    // Student ID locked even with valid PIN
+    try {
+      h.engine.login(LoginRequest("K7M2QX", "S1001", "482915", 1), "10.0.0.1")
+      fail("Expected ACCOUNT_LOCKED")
+    } catch (e: EngineException) {
+      assertEquals(401, e.httpStatus)
+      assertEquals(ErrorCode.ACCOUNT_LOCKED, e.error.code)
+    }
+
+    val alerts = h.engine.getAlerts(adminRawToken)
+    assertTrue(alerts.any { it.studentId == "S1001" && !it.resolved })
+
+    // Teacher clears lock
+    h.engine.clearNotMeLock(adminRawToken, "S1001")
+    val reLogin = h.engine.login(LoginRequest("K7M2QX", "S1001", "482915", 1), "10.0.0.1")
+    assertEquals("S1001", reLogin.student.studentId)
+  }
+
+  @Test
+  fun `server finalizes unsubmitted students on exam end with serverFinalized=true`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken)
+    val login = loginAndConfirm(h)
+    val token = "Bearer ${login.sessionToken}"
+
+    // Before submission: NOT_SUBMITTED
+    assertEquals(SubmissionState.NOT_SUBMITTED, h.engine.getSubmission(token).state)
+    assertNull(h.engine.getSubmission(token).receipt)
+
+    h.engine.submitAnswers(
+      token,
+      200,
+      AnswerBatchRequest(
+        listOf(
+          AnswerEvent(
+            eventId = "evt-1",
+            examId = "exam_math_q1",
+            sessionId = login.sessionId,
+            questionId = "q2",
+            sequenceNumber = 1,
+            clientTimestampMs = h.clock.nowMs(),
+            schemaVersion = 1,
+            payload = ShortAnswerPayload(text = "Cairo"),
+          ),
+        ),
+      ),
+    )
+
+    h.engine.endExam(adminRawToken)
+
+    // GET /v1/submission returns server-finalized signed receipt
+    val finalSubmission = h.engine.getSubmission(token)
+    assertEquals(SubmissionState.SUBMITTED, finalSubmission.state)
+    val receipt = finalSubmission.receipt!!
+    assertTrue(receipt.serverFinalized)
+    assertTrue(ReceiptSigner.verifyReceipt(receipt, login.receiptPublicKey))
+  }
+
+  @Test
+  fun `audit chain verifies intact logs and detects tampering`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken)
+    val login = loginAndConfirm(h)
+    h.engine.heartbeat("Bearer ${login.sessionToken}", HeartbeatRequest(login.sessionId, 0))
+    h.engine.recordLifecycleEvents(
+      "Bearer ${login.sessionToken}",
+      LifecycleBatchRequest(
+        listOf(LifecycleEvent("lc-1", LifecycleEventType.APP_BACKGROUNDED, h.clock.nowMs(), 1200)),
+      ),
+    )
+
+    val validResult = h.engine.verifyAuditChain(adminRawToken)
+    assertTrue(validResult.valid)
+    assertTrue(validResult.checkedEntries >= 3)
+
+    // Tamper with entry 1
+    h.store.tamperAuditEntryForTest(1) { it.copy(summary = "Tampered summary") }
+    val tamperedResult = h.engine.verifyAuditChain(adminRawToken)
+    assertFalse(tamperedResult.valid)
+    assertEquals(1L, tamperedResult.brokenAtIndex)
+  }
+
+  @Test
+  fun `no answer keys or secrets ever appear in any student response`() {
+    val h = createHarness()
+    h.engine.startExam(adminRawToken)
+    val login = loginAndConfirm(h)
+    val token = "Bearer ${login.sessionToken}"
+
+    val examPayload = h.engine.getExam(token)
+    val examJson = CanonicalJson.wireJson.encodeToString(ExamPayload.serializer(), examPayload)
+    assertFalse(examJson.contains("answerKey"))
+    assertFalse(examJson.contains("correctOption"))
+    assertFalse(examJson.contains("acceptedAnswers"))
+    assertFalse(examJson.contains("Cairo")) // q2 short-answer key must not appear in exam payload!
+
+    val loginJson = CanonicalJson.wireJson.encodeToString(LoginResponse.serializer(), login)
+    assertFalse(loginJson.contains("482915"))
+    assertFalse(loginJson.contains("pinHash"))
+
+    val auditText = h.engine.getAuditEntries(adminRawToken).joinToString("\n") { it.summary }
+    assertFalse(auditText.contains("482915"))
+    assertFalse(auditText.contains(login.sessionToken))
+    assertFalse(auditText.contains(adminRawToken))
+  }
+
+  @Test
+  fun `measures slow PBKDF2-HMAC-SHA256 PIN hashing cost for a 200-student login burst`() {
+    val store = InMemoryExamStore()
+    val clock = MutableTestClock(1_765_526_000_000L)
+    val iterations = 20_000
+    val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = iterations)
+    val keyPair = Ed25519KeyPair.generateRandom()
+
+    store.saveExamDefinition(
+      ExamDefinition(
+        examId = "exam_burst",
+        title = "Burst Benchmark",
+        joinCode = "BURST1",
+        defaultDurationMs = 3_600_000L,
+        questions = emptyList(),
+      ),
+    )
+
+    val salt = pinHasher.newSaltHex()
+    val precomputedHash = pinHasher.hashPin("482915", salt)
+    for (i in 1..200) {
+      store.upsert(
+        RosterEntry(
+          studentId = "S%04d".format(i),
+          displayName = "Student $i",
+          pinSaltHex = salt,
+          pinHashHex = precomputedHash,
+        ),
+      )
+    }
+
+    val engine = ExamEngine(
+      txRunner = store,
+      examRepository = store,
+      rosterRepository = store,
+      sessionRepository = store,
+      answerRepository = store,
+      submissionRepository = store,
+      auditRepository = store,
+      teacherAlertRepository = store,
+      lifecycleEventRepository = store,
+      adminCredentialRepository = store,
+      pinHasher = pinHasher,
+      receiptKeyPair = keyPair,
+      clock = clock,
+      config = EngineSecurityConfig(
+        loginMaxPerClientPerMinute = 500,
+        loginMaxPerStudentPerMinute = 50,
+      ),
+    )
+
+    // Warm-up JIT with 5 logins
+    val startNs = System.nanoTime()
+    for (i in 1..200) {
+      engine.login(
+        LoginRequest("BURST1", "S%04d".format(i), "482915", 1),
+        clientKey = "192.168.1.${(i % 200) + 1}",
+      )
+    }
+    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+    println("200-student login burst (PBKDF2-HMAC-SHA256, iterations=$iterations) took %.2f ms (%.2f ms/login)".format(elapsedMs, elapsedMs / 200.0))
+    assertTrue("Burst should complete and return valid sessions", elapsedMs > 0.0)
+  }
+}

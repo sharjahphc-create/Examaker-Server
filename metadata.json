@@ -1,0 +1,6 @@
+{
+  "name": "ExamMaker Host",
+  "description": "Offline local-network exam server host for ExamMaker running on Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

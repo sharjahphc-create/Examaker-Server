@@ -1,0 +1,32 @@
+<resources>
+    <string name="app_name">ExamMaker Host</string>
+    <string name="host_title">ExamMaker Server Host</string>
+    <string name="host_subtitle">Local classroom exam server</string>
+    <string name="status_running">Server Running</string>
+    <string name="status_stopped">Server Stopped</string>
+    <string name="status_starting">Starting Server…</string>
+    <string name="status_stopping">Stopping Server…</string>
+    <string name="debug_http_banner_title">NOT SECURE - development only</string>
+    <string name="debug_http_banner_body">Serving plain HTTP in a debug build. Never use in real exams. Release builds block plain HTTP until Milestone S3 TLS is implemented.</string>
+    <string name="release_tls_required_title">TLS Required in Release Builds</string>
+    <string name="release_tls_required_body">Plain HTTP cannot be enabled in release builds. Certificate generation and HTTPS/WSS will arrive in Milestone S3.</string>
+    <string name="action_start_server">Start Server</string>
+    <string name="action_stop_server">Stop Server</string>
+    <string name="action_grant_notification_permission">Allow Status Notification</string>
+    <string name="notification_permission_rationale">ExamMaker Host uses a persistent notification while the exam server is running so you can monitor status and tap Stop anytime.</string>
+    <string name="label_address">Bind Address</string>
+    <string name="label_port">Port</string>
+    <string name="label_uptime">Uptime</string>
+    <string name="label_transport">Transport</string>
+    <string name="label_hello_probe">Local /v1/hello Endpoint</string>
+    <string name="label_milestones_title">Upcoming Host Milestones</string>
+    <string name="milestone_s3">S3 — TLS certificate, QR fingerprint &amp; WSS /v1/live</string>
+    <string name="milestone_s4">S4 — SQLite WAL persistence, backups &amp; recovery</string>
+    <string name="milestone_s5">S5 — Wake/Wi-Fi locks, thermal &amp; battery readiness</string>
+    <string name="milestone_s6">S6 — Teacher roster, dashboard, grading &amp; export</string>
+    <string name="notification_channel_name">Exam Server Status</string>
+    <string name="notification_channel_description">Shows live status and a Stop button while the ExamMaker server is active.</string>
+    <string name="notification_stop_action">Stop</string>
+    <string name="notification_title_running">ExamMaker Server Running</string>
+    <string name="address_unavailable">No local Wi-Fi IP detected (loopback only)</string>
+</resources>

@@ -1,0 +1,179 @@
+package com.exammaker.engine.model
+
+/**
+ * Server-only answer key. NEVER serialized to any student endpoint before authorized release.
+ */
+sealed class AnswerKey {
+  data class SingleChoice(val correctOptionId: String) : AnswerKey()
+  data class MultipleSelect(val correctOptionIds: Set<String>) : AnswerKey()
+  data class TrueFalse(val correctValue: Boolean) : AnswerKey()
+  data class ShortAnswer(val acceptedAnswers: Set<String>) : AnswerKey()
+}
+
+data class ServerOption(
+  val optionId: String,
+  val text: String,
+  val assetId: String? = null,
+)
+
+data class ServerQuestion(
+  val questionId: String,
+  val type: QuestionType,
+  val prompt: String,
+  val points: Double? = null,
+  val assetIds: List<String>? = null,
+  val options: List<ServerOption>? = null,
+  val answerKey: AnswerKey? = null,
+)
+
+data class ExamAsset(
+  val assetId: String,
+  val contentType: String,
+  val bytes: ByteArray,
+) {
+  override fun equals(other: Any?): Boolean {
+    if (this === other) return true
+    if (other !is ExamAsset) return false
+    return assetId == other.assetId && contentType == other.contentType && bytes.contentEquals(other.bytes)
+  }
+
+  override fun hashCode(): Int {
+    var result = assetId.hashCode()
+    result = 31 * result + contentType.hashCode()
+    result = 31 * result + bytes.contentHashCode()
+    return result
+  }
+}
+
+data class ExamDefinition(
+  val examId: String,
+  val title: String,
+  val joinCode: String,
+  val schemaVersion: Int = 1,
+  val instructions: String? = null,
+  val defaultDurationMs: Long,
+  val shuffleQuestions: Boolean = false,
+  val shuffleOptions: Boolean = false,
+  val questions: List<ServerQuestion>,
+  val assets: Map<String, ExamAsset> = emptyMap(),
+)
+
+data class ExamRuntimeState(
+  val status: ExamStatus = ExamStatus.NOT_STARTED,
+  val startedAtMs: Long? = null,
+  val baseDeadlineMs: Long? = null,
+  val pausedAtMs: Long? = null,
+  val totalPausedMs: Long = 0L,
+  val endedAtMs: Long? = null,
+)
+
+data class RosterEntry(
+  val studentId: String,
+  val displayName: String,
+  val pinHashHex: String,
+  val pinSaltHex: String,
+  val extraTimeMs: Long = 0L,
+  val lockedByNotMe: Boolean = false,
+  val failedLoginAttempts: Int = 0,
+  val lockoutUntilMs: Long? = null,
+  val replacementApproved: Boolean = false,
+)
+
+data class StudentSession(
+  val sessionId: String,
+  val examId: String,
+  val studentId: String,
+  val tokenHashHex: String,
+  val tokenExpiresAtMs: Long,
+  val createdAtMs: Long,
+  val lastHeartbeatAtMs: Long,
+  val identityConfirmed: Boolean,
+  val revokedAtMs: Long? = null,
+  val revocationReason: SessionRevocationReason? = null,
+  val questionOrder: List<String>,
+  val optionOrders: Map<String, List<String>>,
+  val lastAcceptedSequence: Int = 0,
+)
+
+data class CommittedAnswerEvent(
+  val eventId: String,
+  val examId: String,
+  val sessionId: String,
+  val studentId: String,
+  val questionId: String,
+  val sequenceNumber: Int,
+  val clientTimestampMs: Long,
+  val serverTimestampMs: Long,
+  val schemaVersion: Int,
+  val payload: AnswerPayload,
+)
+
+data class SubmissionRecord(
+  val submissionId: String,
+  val receiptId: String,
+  val examId: String,
+  val studentId: String,
+  val sessionId: String,
+  val idempotencyKey: String,
+  val serverTimestampMs: Long,
+  val answersSha256Hex: String,
+  val serverFinalized: Boolean,
+  val receipt: Receipt,
+)
+
+enum class TeacherAlertType {
+  NOT_ME_REPORTED,
+  ACCOUNT_LOCKED,
+  LIFECYCLE_EVENT,
+}
+
+data class TeacherAlert(
+  val alertId: String,
+  val type: TeacherAlertType,
+  val studentId: String,
+  val sessionId: String? = null,
+  val message: String,
+  val createdAtMs: Long,
+  val resolved: Boolean = false,
+)
+
+data class RecordedLifecycleEvent(
+  val eventId: String,
+  val examId: String,
+  val sessionId: String,
+  val studentId: String,
+  val type: LifecycleEventType,
+  val clientTimestampMs: Long,
+  val serverTimestampMs: Long,
+  val durationMs: Long? = null,
+)
+
+data class AuditEntry(
+  val index: Long,
+  val timestampMs: Long,
+  val eventType: String,
+  val actorType: String,
+  val actorId: String?,
+  val summary: String,
+  val previousHashHex: String,
+  val entryHashHex: String,
+)
+
+data class AuditChainVerificationResult(
+  val valid: Boolean,
+  val checkedEntries: Int,
+  val brokenAtIndex: Long? = null,
+  val reason: String? = null,
+)
+
+enum class TokenType {
+  STUDENT,
+  TEACHER_ADMIN,
+}
+
+data class AdminTokenRecord(
+  val tokenHashHex: String,
+  val adminId: String,
+  val expiresAtMs: Long,
+  val revoked: Boolean = false,
+)
