@@ -1,6 +1,7 @@
 package com.exammaker.engine.persistence
 
 import com.exammaker.engine.model.AcceptedAnswer
+import com.exammaker.engine.model.AdminPasswordRecord
 import com.exammaker.engine.model.AdminTokenRecord
 import com.exammaker.engine.model.AuditChainVerificationResult
 import com.exammaker.engine.model.AuditEntry
@@ -47,6 +48,7 @@ class InMemoryExamStore :
   private val teacherAlerts = LinkedHashMap<String, TeacherAlert>()
   private val lifecycleEvents = LinkedHashMap<Pair<String, String>, RecordedLifecycleEvent>()
   private val adminTokens = LinkedHashMap<String, AdminTokenRecord>()
+  private var adminPasswordRecord: AdminPasswordRecord? = null
 
   @Volatile var failNextCommitBeforeDurableWrite: Boolean = false
   @Volatile var failNextCommitAfterDurableWrite: Boolean = false
@@ -64,6 +66,7 @@ class InMemoryExamStore :
     val teacherAlerts: LinkedHashMap<String, TeacherAlert>,
     val lifecycleEvents: LinkedHashMap<Pair<String, String>, RecordedLifecycleEvent>,
     val adminTokens: LinkedHashMap<String, AdminTokenRecord>,
+    val adminPasswordRecord: AdminPasswordRecord?,
   )
 
   private fun takeSnapshot(): Snapshot =
@@ -82,6 +85,7 @@ class InMemoryExamStore :
       teacherAlerts = LinkedHashMap(teacherAlerts),
       lifecycleEvents = LinkedHashMap(lifecycleEvents),
       adminTokens = LinkedHashMap(adminTokens),
+      adminPasswordRecord = adminPasswordRecord,
     )
 
   private fun restoreSnapshot(s: Snapshot) {
@@ -97,6 +101,7 @@ class InMemoryExamStore :
     teacherAlerts.clear(); teacherAlerts.putAll(s.teacherAlerts)
     lifecycleEvents.clear(); lifecycleEvents.putAll(s.lifecycleEvents)
     adminTokens.clear(); adminTokens.putAll(s.adminTokens)
+    adminPasswordRecord = s.adminPasswordRecord
   }
 
   override fun <T> runInTransaction(block: () -> T): T = lock.withLock {
@@ -345,5 +350,18 @@ class InMemoryExamStore :
 
   override fun saveAdminToken(tokenRecord: AdminTokenRecord) = lock.withLock {
     adminTokens[tokenRecord.tokenHashHex] = tokenRecord
+  }
+
+  override fun revokeAdminToken(tokenHashHex: String) = lock.withLock {
+    val existing = adminTokens[tokenHashHex] ?: return@withLock
+    adminTokens[tokenHashHex] = existing.copy(revoked = true)
+  }
+
+  override fun getAdminPasswordRecord(): AdminPasswordRecord? = lock.withLock {
+    adminPasswordRecord
+  }
+
+  override fun saveAdminPasswordRecord(record: AdminPasswordRecord) = lock.withLock {
+    adminPasswordRecord = record
   }
 }

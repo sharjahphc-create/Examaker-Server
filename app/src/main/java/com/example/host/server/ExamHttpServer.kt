@@ -2,6 +2,8 @@ package com.example.host.server
 
 import android.util.Log
 import com.exammaker.engine.ExamEngine
+import com.exammaker.engine.crypto.TlsException
+import com.exammaker.engine.policy.TlsCertificateProvider
 import io.ktor.events.Events
 import io.ktor.events.raiseCatching
 import io.ktor.server.application.Application
@@ -10,46 +12,70 @@ import io.ktor.server.application.ApplicationStarted
 import io.ktor.server.application.ApplicationStarting
 import io.ktor.server.application.ApplicationStopped
 import io.ktor.server.application.ApplicationStopping
-import io.ktor.server.cio.CIO
-import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.ApplicationEngine
 import io.ktor.server.engine.ConnectorType
 import io.ktor.server.engine.EngineConnectorBuilder
+import io.ktor.server.engine.EngineSSLConnectorBuilder
 import io.ktor.server.engine.applicationEnvironment
+import io.ktor.server.netty.Netty
+import io.ktor.server.netty.NettyApplicationEngine
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.runBlocking
+
+enum class TransportMode {
+  HTTPS_TLS,
+  DEBUG_HTTP_TEST_ONLY,
+}
 
 /**
- * Manages the Ktor CIO server lifecycle directly via [CIO.create] and [Application]
+ * Manages the Ktor Netty server lifecycle directly via [Netty.create] and [Application]
  * rather than `embeddedServer(...)`.
  *
- * Why direct [CIOApplicationEngine] instead of `embeddedServer`:
- * Ktor's `EmbeddedServer` holds a lazy `java.nio.file.WatchService` for hot-reloading and
- * instantiates + closes it inside `EmbeddedServer.stop()`, which triggers an uncaught
- * `ClosedWatchServiceException` in Android's `LinuxWatchService$Poller.finalize()` daemon.
- * Creating [CIOApplicationEngine] directly avoids `WatchService` altogether.
+ * Why Netty instead of CIO:
+ * `CIOApplicationEngine` in Ktor 3.1.2 throws `UnsupportedOperationException` on HTTPS connectors.
+ * Netty natively supports TLS 1.2 / 1.3 (`EngineSSLConnectorBuilder`) and WSS WebSockets.
  *
- * Security guard:
- * Plain HTTP is strictly allowed ONLY when [isDebugBuild] is true (Milestone S2 development mode).
- * In release builds, starting without TLS is impossible and throws [IllegalStateException].
+ * Why direct [NettyApplicationEngine] instead of `embeddedServer`:
+ * Ktor's `EmbeddedServer` holds a lazy `java.nio.file.WatchService` whose finalizer throws
+ * `ClosedWatchServiceException` on Android ART. Constructing [NettyApplicationEngine] directly
+ * avoids `WatchService` completely.
  *
- * TODO(Milestone S3): Switch to TLS connector (`8443`) using Keystore-backed X.509 certificate.
+ * Security guards:
+ * - [TransportMode.HTTPS_TLS] (default, port 8443) enforces TLSv1.2 and TLSv1.3 using [tlsCertificateProvider].
+ * - [TransportMode.DEBUG_HTTP_TEST_ONLY] is strictly forbidden in release builds and never used by
+ *   the foreground service.
  */
 class ExamHttpServer(
   private val examEngine: ExamEngine,
   private val isDebugBuild: Boolean,
+  private val tlsCertificateProvider: TlsCertificateProvider? = null,
+  private val liveHub: LiveWebSocketHub = LiveWebSocketHub(examEngine),
   private val logger: (String) -> Unit = { message -> Log.i(TAG, message) },
 ) {
-  private var engineInstance: CIOApplicationEngine? = null
+  init {
+    ensurePureJavaNettyTransport()
+  }
+
+  private var engineInstance: NettyApplicationEngine? = null
   private var applicationInstance: Application? = null
   private var monitorInstance: Events? = null
 
+  @Volatile
+  var boundPort: Int = DEFAULT_HTTPS_PORT
+    private set
+
   @Synchronized
-  fun start(host: String, port: Int = DEFAULT_DEBUG_HTTP_PORT) {
-    if (!isDebugBuild) {
+  fun start(
+    host: String,
+    port: Int = DEFAULT_HTTPS_PORT,
+    mode: TransportMode = TransportMode.HTTPS_TLS,
+    allowCreateTlsCert: Boolean = true,
+  ) {
+    if (mode == TransportMode.DEBUG_HTTP_TEST_ONLY && !isDebugBuild) {
       throw IllegalStateException(
-        "Plain HTTP server is disabled in release builds. TLS (Milestone S3) is required.",
+        "Plain HTTP server is disabled in release builds. HTTPS TLS is required.",
       )
     }
     if (host == "0.0.0.0" && !isDebugBuild) {
@@ -59,19 +85,45 @@ class ExamHttpServer(
     }
     if (engineInstance != null) return
 
-    logger("Binding ExamHttpServer to $host:$port (isDebugBuild=$isDebugBuild)")
+    ensurePureJavaNettyTransport()
+    logger("Binding ExamHttpServer (${mode.name}) to $host:$port (isDebugBuild=$isDebugBuild)")
     val environment = applicationEnvironment()
     val monitor = Events()
-    val config = CIO.configuration {
-      connectors.add(
-        EngineConnectorBuilder(ConnectorType.HTTP).apply {
-          this.host = host
-          this.port = port
-        },
-      )
+
+    val loadedTls = if (mode == TransportMode.HTTPS_TLS) {
+      val provider = tlsCertificateProvider
+        ?: throw TlsException("TlsCertificateProvider is required for HTTPS TLS serving.")
+      provider.loadOrCreateKeyStore(allowCreate = allowCreateTlsCert)
+    } else {
+      null
     }
 
-    var createdEngine: CIOApplicationEngine? = null
+    val config = Netty.configuration {
+      // HTTP/1.1 + WebSockets over TLS works cleanly on all Android API levels without ALPN agents.
+      enableHttp2 = false
+      if (loadedTls != null) {
+        val sslConnector = EngineSSLConnectorBuilder(
+          keyStore = loadedTls.keyStore,
+          keyAlias = loadedTls.keyAlias,
+          keyStorePassword = { loadedTls.keyPassword },
+          privateKeyPassword = { loadedTls.keyPassword },
+        ).apply {
+          this.host = host
+          this.port = port
+          this.enabledProtocols = listOf("TLSv1.2", "TLSv1.3")
+        }
+        connectors.add(sslConnector)
+      } else {
+        connectors.add(
+          EngineConnectorBuilder(ConnectorType.HTTP).apply {
+            this.host = host
+            this.port = port
+          },
+        )
+      }
+    }
+
+    var createdEngine: NettyApplicationEngine? = null
     val app = createApplication(
       environment = environment,
       developmentMode = false,
@@ -79,11 +131,11 @@ class ExamHttpServer(
       monitor = monitor,
       parentCoroutineContext = SupervisorJob() + Dispatchers.IO,
       engineProvider = {
-        checkNotNull(createdEngine) { "CIOApplicationEngine is not initialized yet." }
+        checkNotNull(createdEngine) { "NettyApplicationEngine is not initialized yet." }
       },
     )
 
-    createdEngine = CIO.create(
+    createdEngine = Netty.create(
       environment = environment,
       monitor = monitor,
       developmentMode = false,
@@ -91,13 +143,20 @@ class ExamHttpServer(
       applicationProvider = { app },
     )
 
-    // BaseApplicationEngine subscribes to ApplicationStarting on `monitor` during CIO.create(...)
-    // to merge receive/send pipelines and install default Ktor interceptors & transformations.
     monitor.raiseCatching(ApplicationStarting, app, environment.log)
-    app.configureExamMakerRoutes(examEngine, logger)
+    app.configureExamMakerRoutes(
+      engine = examEngine,
+      onStructuredLog = logger,
+      liveHub = liveHub,
+    )
     monitor.raiseCatching(ApplicationStarted, app, environment.log)
 
     createdEngine.start(wait = false)
+    val resolvedPort = runCatching {
+      runBlocking { createdEngine.resolvedConnectors().firstOrNull()?.port }
+    }.getOrNull()
+    boundPort = resolvedPort ?: port
+
     applicationInstance = app
     engineInstance = createdEngine
     monitorInstance = monitor
@@ -112,11 +171,13 @@ class ExamHttpServer(
     applicationInstance = null
     monitorInstance = null
 
+    liveHub.closeAll()
+
     if (currentEngine != null) {
       try {
         currentEngine.stop(gracePeriodMillis = 1_000L, timeoutMillis = 3_000L)
       } catch (e: Exception) {
-        safeWarn("Error during Ktor server shutdown: ${e.javaClass.simpleName}")
+        safeWarn("Error during Ktor Netty server shutdown: ${e.javaClass.simpleName}")
       }
     }
     if (currentApp != null) {
@@ -156,8 +217,6 @@ class ExamHttpServer(
     parentCoroutineContext: CoroutineContext,
     engineProvider: () -> ApplicationEngine,
   ): Application {
-    // Application's constructor is `public` in JVM bytecode but marked `internal` in Kotlin metadata.
-    // Constructing it directly avoids EmbeddedServer and its lazy WatchService on Android.
     val constructor = Application::class.java.getConstructor(
       ApplicationEnvironment::class.java,
       Boolean::class.javaPrimitiveType,
@@ -178,6 +237,19 @@ class ExamHttpServer(
 
   companion object {
     const val TAG = "ExamHostHttp"
+    const val DEFAULT_HTTPS_PORT = 8443
     const val DEFAULT_DEBUG_HTTP_PORT = 8080
+
+    init {
+      ensurePureJavaNettyTransport()
+    }
+
+    fun ensurePureJavaNettyTransport() {
+      // Prevent Netty KQueue/Epoll static initializers from invoking desktop JNI methods
+      // (sizeofKEvent / offsetofEpollData) on Android ART; forces pure-Java NIO sockets.
+      if (System.getProperty("io.netty.transport.noNative").isNullOrBlank()) {
+        System.setProperty("io.netty.transport.noNative", "true")
+      }
+    }
   }
 }

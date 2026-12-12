@@ -53,8 +53,9 @@ This file records repository gaps, decided choices, and open items across Milest
 10. **PBKDF2 iteration count — Decided baseline (`20,000`), benchmark on real devices in S7**
     - Measured on container JVM (`20,000` iterations): `1,268.84 ms` for 200 logins (`6.34 ms/login`). Keep `20,000` until benchmarked on target budget Android host hardware in Milestone S7.
 
-11. **Ktor CIO & TLS (Milestone S3) — Open for S3**
-    - S2 continues using Ktor `3.1.2` CIO (direct `CIO.create(...)` + `Application`, avoiding `EmbeddedServer` `WatchService` leak). Verify Ktor CIO TLS 1.2+ and SPKI pinning on Android API 24+ during S3.
+11. **Ktor Netty & TLS (`1.2+` / WSS `/v1/live`) — Decided (Milestone S3)**
+    - **Decided:** Switched `ExamHttpServer` from Ktor `CIO` (`3.1.2`, which lacks JVM HTTPS server support) to Ktor `Netty` (`ktor-server-netty:3.1.2`) with `ktor-server-websockets:3.1.2`, direct `NettyApplicationEngine` instantiation (avoiding `WatchService` leak), `enableHttp2 = false` (HTTP/1.1 + WebSockets over TLS on Android API 24+ without ALPN agents), `TLSv1.2`/`TLSv1.3` only, and default HTTPS port `8443`.
+    - Verified via JVM integration test (`ExamMakerKtorRoutesTest`) with OkHttp `CertificatePinner` SPKI SHA-256 pinning and `WSS /v1/live`.
 
 12. **Foreground service type (`specialUse`) — Decided**
     - **Decided:** Keep `android:foregroundServiceType="specialUse"` with `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` for multi-hour exams. Confirm Play Console justification vs direct/MDM distribution before publishing.
@@ -63,6 +64,11 @@ This file records repository gaps, decided choices, and open items across Milest
     - **Unused Gradle plugins removed:** Removed `secrets` and `google-services` plugins from `build.gradle.kts` and `app/build.gradle.kts`; verified `compile_applet`, unit tests, and `:app:assembleDebug` succeed. (Kept `signingConfigs` in `app/build.gradle.kts` untouched as required by AI Studio.)
     - **Platform metadata (`metadata.json`):** Kept `"majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]` in `metadata.json` because AI Studio's environment constraints explicitly forbid removing that platform metadata field; the app itself has zero Gemini/Firebase code, plugins, or dependencies.
     - **Java toolchain / CI choice:** Kept `:engine` on `jvmToolchain(11)` while running `.github/workflows/build.yml` on Temurin JDK 21 with `settings.gradle.kts`'s existing `foojay-resolver-convention` (`1.0.0`). This lets AGP 9.1.1 / Compose run on JDK 21 while Gradle resolves JDK 11 cleanly for `:engine`.
+
+14. **Milestone S3 Decisions (`DECISIONS.md` Q1, Q2, Q3, Q11) — Decided**
+    - **Join QR & Verification Code (`Q1`):** Host generates `exammaker://join?v=1&host=<ip>&port=8443&code=<joinCode>&fp=<64-hex-spki-sha256>&pk=<64-hex-ed25519>` (`JoinQrUri`) rendered via ZXing, plus an 8-character Crockford Base32 verification code (`XXXX-XXXX` derived from `SHA-256(fp || pk)`) displayed separately. The UI explicitly tells teachers that QR scans pin both keys whereas manual typed join relies on manual comparison unless the student app receives the fingerprint separately.
+    - **Key separation (`Q2` / `Q11`):** TLS server identity uses a per-host EC P-256 self-signed X.509 certificate (`fp = SHA-256(SPKI)`), separate from the Ed25519 receipt signing key (`pk`) and stored in a distinct Android KeyStore alias + AES-256-GCM wrapped PKCS#12 file (`AndroidKeystoreTlsCertificateProvider`). Self-signed X.509 cert is assembled directly in pure JVM/ASN.1 DER (`TlsPrimitives.kt`) using `KeyPairGenerator("EC", "secp256r1")` and `SHA256withECDSA` without BouncyCastle.
+    - **Teacher admin password & lockout (`Q3`):** First-run password setup requires `>= 8` chars, hashes via PBKDF2-HMAC-SHA256 (`20,000` iterations) with 16-byte salt persisted in `FileAdminPasswordStore` (mode `0600`), enforces 5 failed unlock attempts -> 5-minute lockout (`AdminAuthLockedException`), and gates session start, join QR reveal, pause/resume/end, and password change behind an active admin session (`FORBIDDEN` on student tokens). No remote teacher REST API is exposed in S3 (reserved for Milestone S6).
 
 ---
 

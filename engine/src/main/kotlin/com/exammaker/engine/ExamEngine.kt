@@ -7,6 +7,9 @@ import com.exammaker.engine.crypto.ReceiptKeyException
 import com.exammaker.engine.crypto.ReceiptKeyProvider
 import com.exammaker.engine.crypto.ReceiptSigner
 import com.exammaker.engine.crypto.TokenGenerator
+import com.exammaker.engine.model.AdminLoginResult
+import com.exammaker.engine.model.AdminPasswordRecord
+import com.exammaker.engine.model.AdminTokenRecord
 import com.exammaker.engine.model.AnswerAck
 import com.exammaker.engine.model.AnswerAckStatus
 import com.exammaker.engine.model.AnswerBatchRequest
@@ -27,6 +30,7 @@ import com.exammaker.engine.model.HeartbeatRequest
 import com.exammaker.engine.model.HeartbeatResponse
 import com.exammaker.engine.model.HelloResponse
 import com.exammaker.engine.model.LifecycleBatchRequest
+import com.exammaker.engine.model.LiveServerMessage
 import com.exammaker.engine.model.LoginRequest
 import com.exammaker.engine.model.LoginResponse
 import com.exammaker.engine.model.MultipleSelectPayload
@@ -78,6 +82,27 @@ class EngineException(
   val retryAfterSeconds: Int? = null,
 ) : RuntimeException(error.message)
 
+sealed class LiveDispatchEvent {
+  data class ExamStatusBroadcast(
+    val status: ExamStatus,
+    val baseDeadlineMs: Long?,
+    val serverTimeMs: Long,
+  ) : LiveDispatchEvent()
+
+  data class StudentDeadlineUpdated(
+    val studentId: String,
+    val status: ExamStatus,
+    val studentDeadlineMs: Long?,
+    val serverTimeMs: Long,
+  ) : LiveDispatchEvent()
+
+  data class SessionRevoked(
+    val sessionId: String,
+    val studentId: String,
+    val reason: SessionRevocationReason,
+  ) : LiveDispatchEvent()
+}
+
 class ExamEngine(
   private val txRunner: TransactionRunner,
   private val examRepository: ExamRepository,
@@ -95,6 +120,7 @@ class ExamEngine(
   private val lateAnswerPolicy: LateAnswerPolicy = RejectAfterDeadlinePolicy,
   private val config: EngineSecurityConfig = EngineSecurityConfig(),
   private val secureRandom: SecureRandom = SecureRandom(),
+  private val onLiveEvent: (LiveDispatchEvent) -> Unit = {},
 ) {
   private val helloRateLimiter =
     SlidingWindowRateLimiter(config.helloMaxPerClientPerMinute, 60_000L)
@@ -106,6 +132,12 @@ class ExamEngine(
     SlidingWindowRateLimiter(config.loginMaxPerStudentPerMinute, 60_000L)
   private val answersSessionRateLimiter =
     SlidingWindowRateLimiter(config.answersMaxPerSessionPerMinute, 60_000L)
+  private val wsConnectRateLimiter =
+    SlidingWindowRateLimiter(config.wsConnectMaxPerClientPerMinute, 60_000L)
+  private val adminLoginClientLimiter =
+    SlidingWindowRateLimiter(config.adminLoginMaxPerClientPerMinute, 60_000L)
+  private val adminFailedClientLimiter =
+    SlidingWindowRateLimiter(config.maxFailedLoginsPerClientPerMinute, 60_000L)
 
   fun receiptPublicKeyBase64Url(): String {
     val runtime = examRepository.getRuntimeState()
@@ -218,7 +250,7 @@ class ExamEngine(
       handleFailedPinAttempt(entry, now, clientKey)
     }
 
-    return txRunner.runInTransaction {
+    val (response, replacedSession) = txRunner.runInTransaction {
       val freshEntry = rosterRepository.findByStudentId(request.studentId)
         ?: throw invalidCredentialsException()
       val cleanedEntry = freshEntry.copy(
@@ -227,6 +259,7 @@ class ExamEngine(
       )
 
       val existingSession = sessionRepository.findActiveSessionByStudentId(freshEntry.studentId, now)
+      var replaced: StudentSession? = null
       if (existingSession != null) {
         if (!freshEntry.replacementApproved) {
           auditRepository.appendAudit(
@@ -245,12 +278,12 @@ class ExamEngine(
             ),
           )
         }
-        sessionRepository.saveSession(
-          existingSession.copy(
-            revokedAtMs = now,
-            revocationReason = SessionRevocationReason.REPLACED,
-          ),
+        val revokedOld = existingSession.copy(
+          revokedAtMs = now,
+          revocationReason = SessionRevocationReason.REPLACED,
         )
+        sessionRepository.saveSession(revokedOld)
+        replaced = revokedOld
         auditRepository.appendAudit(
           timestampMs = now,
           eventType = "SESSION_REPLACED",
@@ -301,7 +334,7 @@ class ExamEngine(
         allowCreate = runtime.status == ExamStatus.NOT_STARTED,
       ).publicKeyBase64Url()
 
-      LoginResponse(
+      val loginResp = LoginResponse(
         sessionId = sessionId,
         sessionToken = rawToken,
         tokenExpiresAtMs = expiresAtMs,
@@ -317,7 +350,18 @@ class ExamEngine(
         identityConfirmed = false,
         receiptPublicKey = receiptPublicKey,
       )
+      loginResp to replaced
     }
+    if (replacedSession != null) {
+      onLiveEvent(
+        LiveDispatchEvent.SessionRevoked(
+          sessionId = replacedSession.sessionId,
+          studentId = replacedSession.studentId,
+          reason = SessionRevocationReason.REPLACED,
+        ),
+      )
+    }
+    return response
   }
 
   fun confirmIdentity(bearerToken: String?): SessionState {
@@ -347,15 +391,14 @@ class ExamEngine(
   fun reportNotMe(bearerToken: String?) {
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
-    txRunner.runInTransaction {
+    val revoked = txRunner.runInTransaction {
       val current = sessionRepository.findSessionById(session.sessionId)
         ?: throw unauthorizedException(ErrorCode.SESSION_EXPIRED)
-      sessionRepository.saveSession(
-        current.copy(
-          revokedAtMs = now,
-          revocationReason = SessionRevocationReason.NOT_ME,
-        ),
+      val next = current.copy(
+        revokedAtMs = now,
+        revocationReason = SessionRevocationReason.NOT_ME,
       )
+      sessionRepository.saveSession(next)
       val rosterEntry = rosterRepository.findByStudentId(current.studentId)
       if (rosterEntry != null) {
         rosterRepository.upsert(rosterEntry.copy(lockedByNotMe = true))
@@ -377,7 +420,15 @@ class ExamEngine(
         actorId = current.studentId,
         summary = "Session ${current.sessionId} revoked and studentId locked after Not Me report.",
       )
+      next
     }
+    onLiveEvent(
+      LiveDispatchEvent.SessionRevoked(
+        sessionId = revoked.sessionId,
+        studentId = revoked.studentId,
+        reason = SessionRevocationReason.NOT_ME,
+      ),
+    )
   }
 
   fun getSessionState(bearerToken: String?): SessionState {
@@ -784,6 +835,289 @@ class ExamEngine(
   }
 
   // -------------------------------------------------------------------------
+  // WSS /v1/live Authorization & Snapshot Helpers (S3)
+  // -------------------------------------------------------------------------
+
+  fun authorizeLiveWebSocket(bearerToken: String?, clientKey: String = "default"): StudentSession {
+    val now = clock.nowMs()
+    val limit = wsConnectRateLimiter.checkAndConsume(clientKey, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
+    return authenticateStudent(bearerToken, now)
+  }
+
+  fun buildLiveInitialMessages(session: StudentSession): List<LiveServerMessage> {
+    val now = clock.nowMs()
+    val runtime = examRepository.getRuntimeState()
+    val rosterEntry = rosterRepository.findByStudentId(session.studentId)
+    return listOf(
+      LiveServerMessage.TimeSync(serverTimeMs = now),
+      LiveServerMessage.ExamStatusChanged(
+        status = runtime.status,
+        studentDeadlineMs = computeStudentDeadlineMs(runtime, rosterEntry),
+        serverTimeMs = now,
+      ),
+    )
+  }
+
+  fun resolveStudentDeadlineMs(studentId: String): Long? {
+    val runtime = examRepository.getRuntimeState()
+    val rosterEntry = rosterRepository.findByStudentId(studentId)
+    return computeStudentDeadlineMs(runtime, rosterEntry)
+  }
+
+  // -------------------------------------------------------------------------
+  // Teacher / Admin Authentication & Lifecycle (S3)
+  // -------------------------------------------------------------------------
+
+  fun isAdminPasswordConfigured(): Boolean =
+    adminCredentialRepository.getAdminPasswordRecord() != null
+
+  fun setupAdminPassword(password: String, adminId: String = "teacher_1"): AdminLoginResult {
+    validateAdminPasswordStrength(password)
+    val now = clock.nowMs()
+    return txRunner.runInTransaction {
+      if (adminCredentialRepository.getAdminPasswordRecord() != null) {
+        throw EngineException(
+          httpStatus = 409,
+          error = ErrorResponse(
+            code = ErrorCode.VALIDATION_FAILED,
+            message = "Admin password is already configured.",
+            retryable = false,
+          ),
+        )
+      }
+      val salt = pinHasher.newSaltHex()
+      val hash = pinHasher.hashPin(password, salt)
+      adminCredentialRepository.saveAdminPasswordRecord(
+        AdminPasswordRecord(
+          adminId = adminId,
+          passwordSaltHex = salt,
+          passwordHashHex = hash,
+          failedAttempts = 0,
+          lockoutUntilMs = null,
+          updatedAtMs = now,
+        ),
+      )
+      val rawToken = TokenGenerator.generateRandomToken(secureRandom)
+      val expiresAtMs = now + config.sessionTokenTtlMs
+      adminCredentialRepository.saveAdminToken(
+        AdminTokenRecord(
+          tokenHashHex = TokenGenerator.hashTokenHex(rawToken),
+          adminId = adminId,
+          expiresAtMs = expiresAtMs,
+        ),
+      )
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "ADMIN_PASSWORD_CONFIGURED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Configured teacher admin password.",
+      )
+      AdminLoginResult(adminToken = rawToken, adminId = adminId, expiresAtMs = expiresAtMs)
+    }
+  }
+
+  fun loginAdmin(password: String, clientKey: String = "default"): AdminLoginResult {
+    if (password.isBlank() || password.length > 128) {
+      throw EngineException(
+        httpStatus = 401,
+        error = ErrorResponse(
+          code = ErrorCode.INVALID_CREDENTIALS,
+          message = "Incorrect teacher password.",
+          retryable = false,
+        ),
+      )
+    }
+    val now = clock.nowMs()
+    val clientLimit = adminLoginClientLimiter.checkAndConsume(clientKey, now)
+    if (!clientLimit.allowed) {
+      throw rateLimitedException(clientLimit.retryAfterMs)
+    }
+    val failedLimit = adminFailedClientLimiter.checkAllowed(clientKey, now)
+    if (!failedLimit.allowed) {
+      throw rateLimitedException(failedLimit.retryAfterMs)
+    }
+
+    val record = adminCredentialRepository.getAdminPasswordRecord()
+    if (record == null) {
+      pinHasher.verifyPin(password, DUMMY_SALT_HEX, DUMMY_HASH_HEX)
+      adminFailedClientLimiter.record(clientKey, now)
+      throw EngineException(
+        httpStatus = 401,
+        error = ErrorResponse(
+          code = ErrorCode.INVALID_CREDENTIALS,
+          message = "Teacher password has not been configured yet.",
+          retryable = false,
+        ),
+      )
+    }
+
+    val lockoutUntil = record.lockoutUntilMs
+    if (lockoutUntil != null && now < lockoutUntil) {
+      pinHasher.verifyPin(password, DUMMY_SALT_HEX, DUMMY_HASH_HEX)
+      adminFailedClientLimiter.record(clientKey, now)
+      throw EngineException(
+        httpStatus = 401,
+        error = ErrorResponse(
+          code = ErrorCode.ACCOUNT_LOCKED,
+          message = "Too many incorrect password attempts. Try again later.",
+          retryable = true,
+          retryAfterMs = (lockoutUntil - now).coerceAtLeast(1L),
+        ),
+      )
+    }
+
+    val valid = pinHasher.verifyPin(password, record.passwordSaltHex, record.passwordHashHex)
+    if (!valid) {
+      adminFailedClientLimiter.record(clientKey, now)
+      val updated = txRunner.runInTransaction {
+        val fresh = adminCredentialRepository.getAdminPasswordRecord() ?: record
+        val attempts = fresh.failedAttempts + 1
+        val nextLockout = if (attempts >= config.maxFailedPinAttempts) {
+          now + config.accountLockoutDurationMs
+        } else {
+          null
+        }
+        val nextRec = fresh.copy(
+          failedAttempts = attempts,
+          lockoutUntilMs = nextLockout,
+          updatedAtMs = now,
+        )
+        adminCredentialRepository.saveAdminPasswordRecord(nextRec)
+        auditRepository.appendAudit(
+          timestampMs = now,
+          eventType = if (nextLockout != null) "ADMIN_LOGIN_LOCKED" else "ADMIN_LOGIN_FAILED",
+          actorType = "TEACHER_ADMIN",
+          actorId = fresh.adminId,
+          summary = if (nextLockout != null) {
+            "Teacher login locked after $attempts failed attempts from $clientKey."
+          } else {
+            "Failed teacher login attempt ($attempts/${config.maxFailedPinAttempts}) from $clientKey."
+          },
+        )
+        nextRec
+      }
+      if (updated.lockoutUntilMs != null) {
+        throw EngineException(
+          httpStatus = 401,
+          error = ErrorResponse(
+            code = ErrorCode.ACCOUNT_LOCKED,
+            message = "Too many incorrect password attempts. Try again later.",
+            retryable = true,
+            retryAfterMs = config.accountLockoutDurationMs,
+          ),
+        )
+      }
+      throw EngineException(
+        httpStatus = 401,
+        error = ErrorResponse(
+          code = ErrorCode.INVALID_CREDENTIALS,
+          message = "Incorrect teacher password.",
+          retryable = false,
+        ),
+      )
+    }
+
+    return txRunner.runInTransaction {
+      val fresh = adminCredentialRepository.getAdminPasswordRecord() ?: record
+      adminCredentialRepository.saveAdminPasswordRecord(
+        fresh.copy(failedAttempts = 0, lockoutUntilMs = null, updatedAtMs = now),
+      )
+      val rawToken = TokenGenerator.generateRandomToken(secureRandom)
+      val expiresAtMs = now + config.sessionTokenTtlMs
+      adminCredentialRepository.saveAdminToken(
+        AdminTokenRecord(
+          tokenHashHex = TokenGenerator.hashTokenHex(rawToken),
+          adminId = fresh.adminId,
+          expiresAtMs = expiresAtMs,
+        ),
+      )
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "ADMIN_LOGIN_SUCCEEDED",
+        actorType = "TEACHER_ADMIN",
+        actorId = fresh.adminId,
+        summary = "Teacher admin signed in.",
+      )
+      AdminLoginResult(adminToken = rawToken, adminId = fresh.adminId, expiresAtMs = expiresAtMs)
+    }
+  }
+
+  fun changeAdminPassword(adminToken: String?, currentPassword: String, newPassword: String) {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    validateAdminPasswordStrength(newPassword)
+    txRunner.runInTransaction {
+      val existing = adminCredentialRepository.getAdminPasswordRecord()
+        ?: throw EngineException(
+          httpStatus = 404,
+          error = ErrorResponse(ErrorCode.NOT_FOUND, "Admin password is not configured.", retryable = false),
+        )
+      if (!pinHasher.verifyPin(currentPassword, existing.passwordSaltHex, existing.passwordHashHex)) {
+        auditRepository.appendAudit(
+          timestampMs = now,
+          eventType = "ADMIN_PASSWORD_CHANGE_FAILED",
+          actorType = "TEACHER_ADMIN",
+          actorId = adminId,
+          summary = "Rejected admin password change due to incorrect current password.",
+        )
+        throw EngineException(
+          httpStatus = 401,
+          error = ErrorResponse(
+            code = ErrorCode.INVALID_CREDENTIALS,
+            message = "Current password is not correct.",
+            retryable = false,
+          ),
+        )
+      }
+      val newSalt = pinHasher.newSaltHex()
+      val newHash = pinHasher.hashPin(newPassword, newSalt)
+      adminCredentialRepository.saveAdminPasswordRecord(
+        existing.copy(
+          passwordSaltHex = newSalt,
+          passwordHashHex = newHash,
+          failedAttempts = 0,
+          lockoutUntilMs = null,
+          updatedAtMs = now,
+        ),
+      )
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "ADMIN_PASSWORD_CHANGED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Teacher admin password updated.",
+      )
+    }
+  }
+
+  fun logoutAdmin(adminToken: String?) {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    val raw = extractBearerToken(adminToken) ?: return
+    val hash = TokenGenerator.hashTokenHex(raw)
+    txRunner.runInTransaction {
+      adminCredentialRepository.revokeAdminToken(hash)
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "ADMIN_LOGOUT",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Teacher admin locked session.",
+      )
+    }
+  }
+
+  private fun validateAdminPasswordStrength(password: String) {
+    if (password.length < 8 || password.length > 128) {
+      throw validationFailedException("Teacher password must be between 8 and 128 characters.")
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Teacher / Admin Operations (MUST reject student tokens!)
   // -------------------------------------------------------------------------
 
@@ -792,7 +1126,7 @@ class ExamEngine(
     val adminId = authenticateAdmin(adminToken, now)
     // Fail closed BEFORE transitioning exam state if the persistent receipt signing key cannot load.
     requireReceiptKeyPair(allowCreate = true)
-    return txRunner.runInTransaction {
+    val next = txRunner.runInTransaction {
       val exam = examRepository.getExamDefinition()
         ?: throw EngineException(
           httpStatus = 404,
@@ -810,12 +1144,12 @@ class ExamEngine(
         )
       }
       val duration = durationOverrideMs ?: exam.defaultDurationMs
-      val next = ExamRuntimeState(
+      val state = ExamRuntimeState(
         status = ExamStatus.ACTIVE,
         startedAtMs = now,
         baseDeadlineMs = now + duration,
       )
-      examRepository.saveRuntimeState(next)
+      examRepository.saveRuntimeState(state)
       auditRepository.appendAudit(
         timestampMs = now,
         eventType = "EXAM_STARTED",
@@ -823,14 +1157,16 @@ class ExamEngine(
         actorId = adminId,
         summary = "Exam ${exam.examId} started with duration ${duration}ms.",
       )
-      next
+      state
     }
+    onLiveEvent(LiveDispatchEvent.ExamStatusBroadcast(next.status, next.baseDeadlineMs, now))
+    return next
   }
 
   fun pauseExam(adminToken: String?): ExamRuntimeState {
     val now = clock.nowMs()
     val adminId = authenticateAdmin(adminToken, now)
-    return txRunner.runInTransaction {
+    val next = txRunner.runInTransaction {
       val current = examRepository.getRuntimeState()
       if (current.status != ExamStatus.ACTIVE) {
         throw EngineException(
@@ -842,8 +1178,8 @@ class ExamEngine(
           ),
         )
       }
-      val next = current.copy(status = ExamStatus.PAUSED, pausedAtMs = now)
-      examRepository.saveRuntimeState(next)
+      val state = current.copy(status = ExamStatus.PAUSED, pausedAtMs = now)
+      examRepository.saveRuntimeState(state)
       auditRepository.appendAudit(
         timestampMs = now,
         eventType = "EXAM_PAUSED",
@@ -851,14 +1187,16 @@ class ExamEngine(
         actorId = adminId,
         summary = "Exam paused.",
       )
-      next
+      state
     }
+    onLiveEvent(LiveDispatchEvent.ExamStatusBroadcast(next.status, next.baseDeadlineMs, now))
+    return next
   }
 
   fun resumeExam(adminToken: String?): ExamRuntimeState {
     val now = clock.nowMs()
     val adminId = authenticateAdmin(adminToken, now)
-    return txRunner.runInTransaction {
+    val next = txRunner.runInTransaction {
       val current = examRepository.getRuntimeState()
       if (current.status != ExamStatus.PAUSED) {
         throw EngineException(
@@ -871,13 +1209,13 @@ class ExamEngine(
         )
       }
       val pausedDuration = current.pausedAtMs?.let { (now - it).coerceAtLeast(0L) } ?: 0L
-      val next = current.copy(
+      val state = current.copy(
         status = ExamStatus.ACTIVE,
         pausedAtMs = null,
         totalPausedMs = current.totalPausedMs + pausedDuration,
         baseDeadlineMs = current.baseDeadlineMs?.plus(pausedDuration),
       )
-      examRepository.saveRuntimeState(next)
+      examRepository.saveRuntimeState(state)
       auditRepository.appendAudit(
         timestampMs = now,
         eventType = "EXAM_RESUMED",
@@ -885,14 +1223,16 @@ class ExamEngine(
         actorId = adminId,
         summary = "Exam resumed after ${pausedDuration}ms pause.",
       )
-      next
+      state
     }
+    onLiveEvent(LiveDispatchEvent.ExamStatusBroadcast(next.status, next.baseDeadlineMs, now))
+    return next
   }
 
   fun endExam(adminToken: String?): ExamRuntimeState {
     val now = clock.nowMs()
     val adminId = authenticateAdmin(adminToken, now)
-    return txRunner.runInTransaction {
+    val (next, changed) = txRunner.runInTransaction {
       val exam = examRepository.getExamDefinition()
         ?: throw EngineException(
           httpStatus = 404,
@@ -900,10 +1240,10 @@ class ExamEngine(
         )
       val current = examRepository.getRuntimeState()
       if (current.status == ExamStatus.ENDED) {
-        return@runInTransaction current
+        return@runInTransaction current to false
       }
-      val next = current.copy(status = ExamStatus.ENDED, endedAtMs = now)
-      examRepository.saveRuntimeState(next)
+      val state = current.copy(status = ExamStatus.ENDED, endedAtMs = now)
+      examRepository.saveRuntimeState(state)
 
       val roster = rosterRepository.listRoster()
       val sessions = sessionRepository.listSessions()
@@ -933,22 +1273,28 @@ class ExamEngine(
         actorId = adminId,
         summary = "Exam ${exam.examId} ended and confirmed unsubmitted students finalized by server.",
       )
-      next
+      state to true
     }
+    if (changed) {
+      onLiveEvent(LiveDispatchEvent.ExamStatusBroadcast(next.status, next.baseDeadlineMs, now))
+    }
+    return next
   }
 
   fun extendStudentDeadline(adminToken: String?, studentId: String, additionalMs: Long): RosterEntry {
     require(additionalMs > 0) { "Extension must be positive" }
     val now = clock.nowMs()
     val adminId = authenticateAdmin(adminToken, now)
-    return txRunner.runInTransaction {
+    val (updated, runtimeStatus, newDeadlineMs) = txRunner.runInTransaction {
       val entry = rosterRepository.findByStudentId(studentId)
         ?: throw EngineException(
           httpStatus = 404,
           error = ErrorResponse(ErrorCode.NOT_FOUND, "Student not found.", retryable = false),
         )
-      val updated = entry.copy(extraTimeMs = entry.extraTimeMs + additionalMs)
-      rosterRepository.upsert(updated)
+      val nextEntry = entry.copy(extraTimeMs = entry.extraTimeMs + additionalMs)
+      rosterRepository.upsert(nextEntry)
+      val runtime = examRepository.getRuntimeState()
+      val studentDeadline = computeStudentDeadlineMs(runtime, nextEntry)
       auditRepository.appendAudit(
         timestampMs = now,
         eventType = "DEADLINE_EXTENDED",
@@ -956,8 +1302,17 @@ class ExamEngine(
         actorId = adminId,
         summary = "Extended deadline for $studentId by ${additionalMs}ms.",
       )
-      updated
+      Triple(nextEntry, runtime.status, studentDeadline)
     }
+    onLiveEvent(
+      LiveDispatchEvent.StudentDeadlineUpdated(
+        studentId = studentId,
+        status = runtimeStatus,
+        studentDeadlineMs = newDeadlineMs,
+        serverTimeMs = now,
+      ),
+    )
+    return updated
   }
 
   fun approveSessionReplacement(adminToken: String?, studentId: String): RosterEntry {

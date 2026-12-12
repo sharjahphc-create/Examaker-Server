@@ -1,17 +1,24 @@
 package com.example.host
 
 import com.example.host.server.ExamHttpServer
+import com.example.host.server.LiveWebSocketHub
 import com.example.host.server.MAX_ANSWER_BODY_BYTES
 import com.example.host.server.MAX_STANDARD_JSON_BODY_BYTES
+import com.example.host.server.TransportMode
 import com.example.host.server.configureExamMakerRoutes
 import com.example.host.server.readBoundedBodyBytes
+import com.example.host.ui.QrCodeRenderer
 import com.exammaker.engine.EngineException
 import com.exammaker.engine.ExamEngine
 import com.exammaker.engine.crypto.CanonicalJson
 import com.exammaker.engine.crypto.InMemoryReceiptKeyProvider
+import com.exammaker.engine.crypto.InMemoryTlsCertificateProvider
+import com.exammaker.engine.crypto.JoinQrUri
 import com.exammaker.engine.crypto.Pbkdf2HmacSha256PinHasher
 import com.exammaker.engine.crypto.ReceiptSigner
 import com.exammaker.engine.crypto.TokenGenerator
+import com.exammaker.engine.crypto.VerificationCode
+import com.exammaker.engine.crypto.hexToBytes
 import com.exammaker.engine.model.AdminTokenRecord
 import com.exammaker.engine.model.AnswerAckStatus
 import com.exammaker.engine.model.AnswerBatchResponse
@@ -24,16 +31,23 @@ import com.exammaker.engine.model.ExamPayload
 import com.exammaker.engine.model.ExamStatus
 import com.exammaker.engine.model.HeartbeatResponse
 import com.exammaker.engine.model.HelloResponse
+import com.exammaker.engine.model.LiveServerMessage
+import com.exammaker.engine.model.LoginRequest
 import com.exammaker.engine.model.LoginResponse
 import com.exammaker.engine.model.QuestionType
 import com.exammaker.engine.model.RosterEntry
 import com.exammaker.engine.model.ServerOption
 import com.exammaker.engine.model.ServerQuestion
+import com.exammaker.engine.model.SessionRevocationReason
 import com.exammaker.engine.model.SessionState
 import com.exammaker.engine.model.SubmissionResult
 import com.exammaker.engine.model.SubmissionState
 import com.exammaker.engine.persistence.InMemoryExamStore
 import com.exammaker.engine.policy.MutableTestClock
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -46,9 +60,27 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
 import io.ktor.utils.io.ByteReadChannel
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import java.util.Base64
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.Buffer
 import kotlinx.io.Source
+import okhttp3.CertificatePinner
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -59,7 +91,10 @@ import org.junit.Test
 
 class ExamMakerKtorRoutesTest {
 
-  private fun setupEngine(logs: MutableList<String>): Pair<ExamEngine, String> {
+  private fun setupEngine(
+    logs: MutableList<String>,
+    liveHubProvider: (() -> LiveWebSocketHub?)? = null,
+  ): Pair<ExamEngine, String> {
     val store = InMemoryExamStore()
     val clock = MutableTestClock(1_765_526_000_000L)
     val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = 1_000)
@@ -129,6 +164,7 @@ class ExamMakerKtorRoutesTest {
       pinHasher = pinHasher,
       receiptKeyProvider = keyProvider,
       clock = clock,
+      onLiveEvent = { event -> liveHubProvider?.invoke()?.dispatch(event) },
     )
     engine.startExam(adminToken)
     return engine to adminToken
@@ -164,7 +200,8 @@ class ExamMakerKtorRoutesTest {
   fun `release mode refuses to start plain HTTP server`() {
     val logs = mutableListOf<String>()
     val (engine, _) = setupEngine(logs)
-    ExamHttpServer(examEngine = engine, isDebugBuild = false).start(host = "127.0.0.1", port = 0)
+    ExamHttpServer(examEngine = engine, isDebugBuild = false)
+      .start(host = "127.0.0.1", port = 0, mode = TransportMode.DEBUG_HTTP_TEST_ONLY)
   }
 
   @Test
@@ -204,7 +241,7 @@ class ExamMakerKtorRoutesTest {
       logger = { logs.add(it) },
     )
     try {
-      server.start(host = "127.0.0.1", port = port)
+      server.start(host = "127.0.0.1", port = port, mode = TransportMode.DEBUG_HTTP_TEST_ONLY)
       val conn = (java.net.URL("http://127.0.0.1:$port/v1/hello").openConnection() as java.net.HttpURLConnection).apply {
         requestMethod = "GET"
         connectTimeout = 3000
@@ -496,5 +533,259 @@ class ExamMakerKtorRoutesTest {
       ErrorCode.PAYLOAD_TOO_LARGE,
       CanonicalJson.wireJson.decodeFromString(ErrorResponse.serializer(), rejectAns.bodyAsText()).code,
     )
+  }
+
+  // -------------------------------------------------------------------------
+  // S3 — TLS 1.2+ SPKI Certificate Pinning, WSS /v1/live & QR Round-Trip Tests
+  // -------------------------------------------------------------------------
+
+  private fun buildSpkiPinnedOkHttpClient(
+    trustedCert: X509Certificate,
+    pinBase64: String,
+  ): OkHttpClient {
+    val trustStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+      load(null, null)
+      setCertificateEntry("pinned-leaf", trustedCert)
+    }
+    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+      init(trustStore)
+    }
+    val trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+    val sslContext = SSLContext.getInstance("TLS").apply {
+      init(null, arrayOf(trustManager), SecureRandom())
+    }
+    val pinner = CertificatePinner.Builder()
+      .add("127.0.0.1", "sha256/$pinBase64")
+      .build()
+    return OkHttpClient.Builder()
+      .sslSocketFactory(sslContext.socketFactory, trustManager)
+      .certificatePinner(pinner)
+      .connectTimeout(5, TimeUnit.SECONDS)
+      .readTimeout(5, TimeUnit.SECONDS)
+      .build()
+  }
+
+  @Test
+  fun `S3 Netty TLS server accepts matching OkHttp SPKI pin in release mode and rejects mismatched SPKI pin`() {
+    val logs = mutableListOf<String>()
+    val (engine, _) = setupEngine(logs)
+    val tlsProvider = InMemoryTlsCertificateProvider()
+    val loaded = tlsProvider.loadOrCreateKeyStore(allowCreate = true)
+    val server = ExamHttpServer(
+      examEngine = engine,
+      isDebugBuild = false, // Release mode MUST allow HTTPS_TLS
+      tlsCertificateProvider = tlsProvider,
+      logger = { logs.add(it) },
+    )
+    try {
+      server.start(host = "127.0.0.1", port = 0, mode = TransportMode.HTTPS_TLS)
+      assertEquals("true", System.getProperty("io.netty.transport.noNative"))
+      assertFalse(io.netty.channel.kqueue.KQueue.isAvailable())
+      assertFalse(io.netty.channel.epoll.Epoll.isAvailable())
+      assertTrue(
+        io.netty.channel.kqueue.KQueue.unavailabilityCause()?.message?.contains("noNative") == true,
+      )
+      assertTrue(
+        io.netty.channel.epoll.Epoll.unavailabilityCause()?.message?.contains("noNative") == true,
+      )
+      val port = server.boundPort
+      assertTrue(port > 0)
+
+      val expectedPinB64 = Base64.getEncoder().encodeToString(loaded.spkiFingerprintHex.hexToBytes())
+      val pinnedClient = buildSpkiPinnedOkHttpClient(loaded.certificate, expectedPinB64)
+
+      val helloResp = pinnedClient.newCall(
+        Request.Builder().url("https://127.0.0.1:$port/v1/hello").get().build(),
+      ).execute()
+      assertEquals(200, helloResp.code)
+      val helloJson = helloResp.body?.string().orEmpty()
+      assertTrue(helloJson.contains("\"apiVersion\":1"))
+      val handshake = helloResp.handshake
+      assertNotNull(handshake)
+      assertTrue(
+        "Expected TLS 1.2 or TLS 1.3 handshake, got ${handshake!!.tlsVersion}",
+        handshake.tlsVersion.javaName == "TLSv1.2" || handshake.tlsVersion.javaName == "TLSv1.3",
+      )
+
+      // Full HTTPS login check over pinned TLS
+      val loginReq = """{"joinCode":"K7M2QX","studentId":"S1001","pin":"482915","clientApiVersion":1}"""
+        .toRequestBody("application/json".toMediaType())
+      val loginResp = pinnedClient.newCall(
+        Request.Builder().url("https://127.0.0.1:$port/v1/login").post(loginReq).build(),
+      ).execute()
+      assertEquals(200, loginResp.code)
+      val parsedLogin = CanonicalJson.wireJson.decodeFromString(
+        LoginResponse.serializer(),
+        loginResp.body!!.string(),
+      )
+      assertEquals("S1001", parsedLogin.student.studentId)
+
+      // Mismatched SPKI pin MUST fail closed with SSLPeerUnverifiedException
+      val wrongPinB64 = Base64.getEncoder().encodeToString(ByteArray(32) { 0x5A })
+      val wrongPinClient = buildSpkiPinnedOkHttpClient(loaded.certificate, wrongPinB64)
+      try {
+        wrongPinClient.newCall(
+          Request.Builder().url("https://127.0.0.1:$port/v1/hello").get().build(),
+        ).execute()
+        fail("Expected SSLPeerUnverifiedException when SPKI pin does not match")
+      } catch (_: SSLPeerUnverifiedException) {
+        // expected
+      }
+    } finally {
+      server.stopGracefully()
+    }
+  }
+
+  @Test
+  fun `S3 WSS live endpoint enforces Bearer header auth, rejects query tokens and admin tokens, and pushes live events`() {
+    val logs = mutableListOf<String>()
+    var hubRef: LiveWebSocketHub? = null
+    val (engine, adminToken) = setupEngine(logs) { hubRef }
+    hubRef = LiveWebSocketHub(engine, timeSyncIntervalMs = 60_000L)
+
+    val tlsProvider = InMemoryTlsCertificateProvider()
+    val loaded = tlsProvider.loadOrCreateKeyStore(allowCreate = true)
+    val server = ExamHttpServer(
+      examEngine = engine,
+      isDebugBuild = true,
+      tlsCertificateProvider = tlsProvider,
+      liveHub = hubRef,
+      logger = { logs.add(it) },
+    )
+    try {
+      server.start(host = "127.0.0.1", port = 0, mode = TransportMode.HTTPS_TLS)
+      val port = server.boundPort
+      val expectedPinB64 = Base64.getEncoder().encodeToString(loaded.spkiFingerprintHex.hexToBytes())
+      val client = buildSpkiPinnedOkHttpClient(loaded.certificate, expectedPinB64)
+
+      val login = engine.login(LoginRequest("K7M2QX", "S1001", "482915", 1), "127.0.0.1")
+      val studentBearer = "Bearer ${login.sessionToken}"
+
+      // 1. Query string token MUST be rejected (401)
+      val queryReject = client.newCall(
+        Request.Builder().url("https://127.0.0.1:$port/v1/live?token=${login.sessionToken}").get().build(),
+      ).execute()
+      assertEquals(401, queryReject.code)
+
+      // 2. Missing Authorization header MUST be rejected (401)
+      val unauthReject = client.newCall(
+        Request.Builder().url("https://127.0.0.1:$port/v1/live").get().build(),
+      ).execute()
+      assertEquals(401, unauthReject.code)
+
+      // 3. Admin token MUST be rejected with 403 FORBIDDEN
+      val adminReject = client.newCall(
+        Request.Builder()
+          .url("https://127.0.0.1:$port/v1/live")
+          .header("Authorization", "Bearer $adminToken")
+          .get()
+          .build(),
+      ).execute()
+      assertEquals(403, adminReject.code)
+      val adminErr = CanonicalJson.wireJson.decodeFromString(
+        ErrorResponse.serializer(),
+        adminReject.body!!.string(),
+      )
+      assertEquals(ErrorCode.FORBIDDEN, adminErr.code)
+
+      // 4. Valid student Bearer header opens WSS /v1/live and receives initial + pushed events
+      val incomingFrames = LinkedBlockingQueue<String>()
+      val closedReasons = LinkedBlockingQueue<Int>()
+      val ws = client.newWebSocket(
+        Request.Builder()
+          .url("wss://127.0.0.1:$port/v1/live")
+          .header("Authorization", studentBearer)
+          .build(),
+        object : WebSocketListener() {
+          override fun onMessage(webSocket: WebSocket, text: String) {
+            incomingFrames.offer(text)
+          }
+
+          override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            closedReasons.offer(code)
+            webSocket.close(code, reason)
+          }
+
+          override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            closedReasons.offer(-1)
+          }
+        },
+      )
+
+      val msg1 = CanonicalJson.wireJson.decodeFromString(
+        LiveServerMessage.serializer(),
+        incomingFrames.poll(5, TimeUnit.SECONDS)!!,
+      )
+      val msg2 = CanonicalJson.wireJson.decodeFromString(
+        LiveServerMessage.serializer(),
+        incomingFrames.poll(5, TimeUnit.SECONDS)!!,
+      )
+      assertTrue(msg1 is LiveServerMessage.TimeSync)
+      assertTrue(msg2 is LiveServerMessage.ExamStatusChanged)
+      assertEquals(ExamStatus.ACTIVE, (msg2 as LiveServerMessage.ExamStatusChanged).status)
+
+      // Trigger pause & resume -> student receives exam.status PAUSED then ACTIVE
+      engine.pauseExam(adminToken)
+      val pausedMsg = CanonicalJson.wireJson.decodeFromString(
+        LiveServerMessage.serializer(),
+        incomingFrames.poll(5, TimeUnit.SECONDS)!!,
+      ) as LiveServerMessage.ExamStatusChanged
+      assertEquals(ExamStatus.PAUSED, pausedMsg.status)
+
+      engine.resumeExam(adminToken)
+      val resumedMsg = CanonicalJson.wireJson.decodeFromString(
+        LiveServerMessage.serializer(),
+        incomingFrames.poll(5, TimeUnit.SECONDS)!!,
+      ) as LiveServerMessage.ExamStatusChanged
+      assertEquals(ExamStatus.ACTIVE, resumedMsg.status)
+
+      // Trigger reportNotMe -> student receives session.revoked(NOT_ME) and socket closes
+      engine.reportNotMe(studentBearer)
+      val revokedMsg = CanonicalJson.wireJson.decodeFromString(
+        LiveServerMessage.serializer(),
+        incomingFrames.poll(5, TimeUnit.SECONDS)!!,
+      ) as LiveServerMessage.SessionRevoked
+      assertEquals(SessionRevocationReason.NOT_ME, revokedMsg.reason)
+      assertNotNull(closedReasons.poll(5, TimeUnit.SECONDS))
+      ws.cancel()
+    } finally {
+      server.stopGracefully()
+    }
+  }
+
+  @Test
+  fun `S3 ZXing QR code round-trip encodes and decodes canonical exammaker join URI`() {
+    val tlsProvider = InMemoryTlsCertificateProvider()
+    val fp = tlsProvider.spkiFingerprintHex()
+    val receiptPk = InMemoryReceiptKeyProvider(ByteArray(32) { it.toByte() })
+      .getOrCreateKeyPair(allowCreate = true)
+      .publicKeyBase64Url()
+    val uri = JoinQrUri.build(
+      host = "192.168.1.20",
+      port = 8443,
+      code = "K7M2QX",
+      fingerprintHex = fp,
+      receiptPublicKey = receiptPk,
+    )
+
+    val matrix = QrCodeRenderer.encodeBitMatrix(uri, sizePx = 384)
+    val w = matrix.width
+    val h = matrix.height
+    val rgb = IntArray(w * h)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        rgb[y * w + x] = if (matrix[x, y]) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+      }
+    }
+    val decoded = QRCodeReader().decode(
+      BinaryBitmap(HybridBinarizer(RGBLuminanceSource(w, h, rgb))),
+    )
+    val payload = JoinQrUri.parse(decoded.text)
+    assertEquals("192.168.1.20", payload.host)
+    assertEquals(8443, payload.port)
+    assertEquals("K7M2QX", payload.code)
+    assertEquals(fp, payload.fingerprintHex)
+    assertEquals(receiptPk, payload.receiptPublicKey)
+    assertEquals(VerificationCode.compute("K7M2QX", fp), VerificationCode.compute(payload.code, payload.fingerprintHex))
   }
 }

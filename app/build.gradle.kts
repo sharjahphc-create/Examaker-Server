@@ -82,6 +82,7 @@ android {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
       excludes += "/META-INF/INDEX.LIST"
       excludes += "/META-INF/io.netty.versions.properties"
+      excludes += "/META-INF/native-image/**"
     }
   }
 }
@@ -126,15 +127,18 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.ktor.server.core)
-  implementation(libs.ktor.server.cio)
+  implementation(libs.ktor.server.netty)
+  implementation(libs.ktor.server.websockets)
   implementation(libs.ktor.server.content.negotiation)
   implementation(libs.ktor.serialization.kotlinx.json)
   implementation(libs.ktor.server.status.pages)
+  implementation(libs.zxing.core)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
+  testImplementation(libs.okhttp)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)

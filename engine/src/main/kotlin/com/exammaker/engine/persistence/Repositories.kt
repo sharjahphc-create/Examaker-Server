@@ -2,6 +2,7 @@ package com.exammaker.engine.persistence
 
 import com.exammaker.engine.crypto.Sha256
 import com.exammaker.engine.model.AcceptedAnswer
+import com.exammaker.engine.model.AdminPasswordRecord
 import com.exammaker.engine.model.AdminTokenRecord
 import com.exammaker.engine.model.AuditChainVerificationResult
 import com.exammaker.engine.model.AuditEntry
@@ -82,6 +83,9 @@ interface LifecycleEventRepository {
 interface AdminCredentialRepository {
   fun findAdminByTokenHash(tokenHashHex: String): AdminTokenRecord?
   fun saveAdminToken(tokenRecord: AdminTokenRecord)
+  fun revokeAdminToken(tokenHashHex: String)
+  fun getAdminPasswordRecord(): AdminPasswordRecord?
+  fun saveAdminPasswordRecord(record: AdminPasswordRecord)
 }
 
 object AuditChainHasher {

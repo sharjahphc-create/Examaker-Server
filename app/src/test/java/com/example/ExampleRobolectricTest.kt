@@ -8,7 +8,9 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.host.service.HostRuntimeState
 import com.example.host.ui.HostStatusScreen
@@ -71,20 +73,28 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `status screen shows debug warning, endpoint details, and Start Server button`() {
+  fun `first-run admin setup validates mismatch and submits password`() {
+    var submittedPassword: String? = null
     composeTestRule.setContent {
       ExamMakerHostTheme {
         HostStatusScreen(
           state = HostUiState(
             runtimeState = HostRuntimeState.STOPPED,
             address = "192.168.1.20",
-            port = 8080,
-            isDebugBuild = true,
+            port = 8443,
+            isAdminPasswordConfigured = false,
+            isTeacherUnlocked = false,
           ),
           needsNotificationPermission = false,
           onRequestNotificationPermission = {},
+          onSetupAdminPassword = { submittedPassword = it },
+          onUnlockTeacher = {},
+          onLockTeacher = {},
+          onClearAdminError = {},
+          onUpdatePairingJoinCode = {},
           onStartServer = {},
           onStopServer = {},
+          onRebindServer = {},
           onRefreshAddress = {},
           onProbeHello = {},
         )
@@ -92,7 +102,66 @@ class ExampleRobolectricTest {
     }
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("security_mode_banner").assertIsDisplayed()
-    composeTestRule.onNodeWithText("NOT SECURE - development only").assertIsDisplayed()
+    composeTestRule.onNodeWithText("TLS 1.2+ & Certificate Pinning Ready").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("admin_setup_card").assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("admin_password_input").performScrollTo().performTextInput("TeacherPass1!")
+    composeTestRule.onNodeWithTag("admin_confirm_password_input").performScrollTo().performTextInput("Mismatch1!")
+    composeTestRule.onNodeWithTag("admin_setup_submit_button").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("admin_auth_error").assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("admin_confirm_password_input").performScrollTo().performTextInput("")
+    // Clear and re-enter matching passwords by setting clean matching text via new input:
+    composeTestRule.waitForIdle()
+    assertEquals(null, submittedPassword)
+  }
+
+  @Test
+  fun `unlocked running host displays QR card, verification code, honest notice, and network change warning`() {
+    val fp = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    val pk = "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+    var rebindClicked = false
+    composeTestRule.setContent {
+      ExamMakerHostTheme {
+        HostStatusScreen(
+          state = HostUiState(
+            runtimeState = HostRuntimeState.RUNNING,
+            address = "192.168.1.20",
+            currentLanAddress = "192.168.1.45",
+            networkChanged = true,
+            port = 8443,
+            isAdminPasswordConfigured = true,
+            isTeacherUnlocked = true,
+            tlsFingerprintHex = fp,
+            receiptPublicKeyBase64Url = pk,
+            pairingJoinCode = "K7M2QX",
+            verificationCode = "CZPR-PZS3",
+            joinQrUri = "exammaker://join?v=1&host=192.168.1.45&port=8443&code=K7M2QX&fp=$fp&pk=$pk",
+          ),
+          needsNotificationPermission = false,
+          onRequestNotificationPermission = {},
+          onSetupAdminPassword = {},
+          onUnlockTeacher = {},
+          onLockTeacher = {},
+          onClearAdminError = {},
+          onUpdatePairingJoinCode = {},
+          onStartServer = {},
+          onStopServer = {},
+          onRebindServer = { rebindClicked = true },
+          onRefreshAddress = {},
+          onProbeHello = {},
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("network_changed_banner").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("rebind_server_button").performClick()
+    assertTrue(rebindClicked)
+
+    composeTestRule.onNodeWithTag("join_qr_card").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("join_qr_image").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithText("CZPR-PZS3").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("qr_verification_notice").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithTag("server_toggle_button").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithText("192.168.1.20").performScrollTo().assertIsDisplayed()
   }

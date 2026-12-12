@@ -180,6 +180,21 @@ data class AdminTokenRecord(
   val revoked: Boolean = false,
 )
 
+data class AdminPasswordRecord(
+  val adminId: String = "teacher_1",
+  val passwordSaltHex: String,
+  val passwordHashHex: String,
+  val failedAttempts: Int = 0,
+  val lockoutUntilMs: Long? = null,
+  val updatedAtMs: Long,
+)
+
+data class AdminLoginResult(
+  val adminToken: String,
+  val adminId: String,
+  val expiresAtMs: Long,
+)
+
 enum class RosterStudentStatus {
   NOT_LOGGED_IN,
   LOGGED_IN,

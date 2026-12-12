@@ -4,9 +4,19 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.host.network.LocalNetworkMonitor
+import com.example.host.server.ExamHttpServer
 import com.example.host.service.HostController
 import com.example.host.service.HostRuntimeState
 import com.example.host.service.ServerStatusSnapshot
+import com.exammaker.engine.crypto.Sha256
+import java.net.URL
+import java.security.SecureRandom
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,18 +27,27 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 
 data class HostUiState(
   val runtimeState: HostRuntimeState = HostRuntimeState.STOPPED,
   val address: String? = null,
-  val port: Int = 8080,
+  val currentLanAddress: String? = null,
+  val networkChanged: Boolean = false,
+  val port: Int = ExamHttpServer.DEFAULT_HTTPS_PORT,
   val uptimeFormatted: String = "00:00:00",
   val isDebugBuild: Boolean = true,
   val errorMessage: String? = null,
   val helloProbeResult: String? = null,
   val isProbingHello: Boolean = false,
+  val tlsFingerprintHex: String? = null,
+  val receiptPublicKeyBase64Url: String? = null,
+  val pairingJoinCode: String = HostController.DEFAULT_PAIRING_JOIN_CODE,
+  val verificationCode: String? = null,
+  val joinQrUri: String? = null,
+  val isAdminPasswordConfigured: Boolean = false,
+  val isTeacherUnlocked: Boolean = false,
+  val adminAuthError: String? = null,
+  val isAuthenticatingAdmin: Boolean = false,
 )
 
 class HostViewModel(application: Application) : AndroidViewModel(application) {
@@ -36,15 +55,16 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   private val detectedLanIp = MutableStateFlow(LocalNetworkMonitor.resolveLocalLanIpv4Address(application))
   private val helloProbeResult = MutableStateFlow<String?>(null)
   private val isProbingHello = MutableStateFlow(false)
+  private val isAuthenticatingAdmin = MutableStateFlow(false)
 
   val uiState: StateFlow<HostUiState> = combine(
     HostController.status,
     nowTickMs,
     detectedLanIp,
     helloProbeResult,
-    isProbingHello,
-  ) { snapshot, nowMs, fallbackIp, probe, probing ->
-    buildUiState(snapshot, nowMs, fallbackIp, probe, probing)
+    combine(isProbingHello, isAuthenticatingAdmin) { probing, auth -> probing to auth },
+  ) { snapshot, nowMs, fallbackIp, probe, flags ->
+    buildUiState(snapshot, nowMs, fallbackIp, probe, flags.first, flags.second)
   }.stateIn(
     scope = viewModelScope,
     started = SharingStarted.WhileSubscribed(5_000L),
@@ -54,6 +74,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       fallbackIp = detectedLanIp.value,
       probe = null,
       probing = false,
+      authenticating = false,
     ),
   )
 
@@ -62,10 +83,50 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       while (isActive) {
         nowTickMs.value = System.currentTimeMillis()
-        detectedLanIp.value = LocalNetworkMonitor.resolveLocalLanIpv4Address(getApplication())
-        delay(1_000L)
+        val ip = LocalNetworkMonitor.resolveLocalLanIpv4Address(getApplication())
+        detectedLanIp.value = ip
+        HostController.onNetworkLanAddressChanged(ip)
+        delay(2_000L)
       }
     }
+  }
+
+  fun setupAdminPassword(password: String) {
+    viewModelScope.launch {
+      isAuthenticatingAdmin.value = true
+      withContext(Dispatchers.IO) {
+        val ok = HostController.setupAdminPassword(getApplication(), password)
+        if (ok) {
+          runCatching { HostController.ensureSecurityMaterialReady(getApplication()) }
+        }
+      }
+      isAuthenticatingAdmin.value = false
+    }
+  }
+
+  fun unlockTeacher(password: String) {
+    viewModelScope.launch {
+      isAuthenticatingAdmin.value = true
+      withContext(Dispatchers.IO) {
+        val ok = HostController.unlockTeacher(getApplication(), password)
+        if (ok) {
+          runCatching { HostController.ensureSecurityMaterialReady(getApplication()) }
+        }
+      }
+      isAuthenticatingAdmin.value = false
+    }
+  }
+
+  fun lockTeacher() {
+    HostController.lockTeacher()
+  }
+
+  fun clearAdminAuthError() {
+    HostController.clearAdminAuthError()
+  }
+
+  fun updatePairingJoinCode(code: String) {
+    HostController.updatePairingJoinCode(code)
   }
 
   fun onStartServerClicked() {
@@ -78,30 +139,56 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     HostController.stopServerFromUi(getApplication())
   }
 
+  fun onRebindServerClicked() {
+    helloProbeResult.value = null
+    HostController.rebindServerFromUi(getApplication())
+  }
+
   fun refreshAddress() {
-    detectedLanIp.value = LocalNetworkMonitor.resolveLocalLanIpv4Address(getApplication())
+    val ip = LocalNetworkMonitor.resolveLocalLanIpv4Address(getApplication())
+    detectedLanIp.value = ip
+    HostController.onNetworkLanAddressChanged(ip)
   }
 
   fun probeLocalHello() {
     val current = uiState.value
     if (current.runtimeState != HostRuntimeState.RUNNING) return
+    val expectedFp = current.tlsFingerprintHex ?: return
     viewModelScope.launch {
       isProbingHello.value = true
       val targetHost = current.address ?: "127.0.0.1"
       val result = withContext(Dispatchers.IO) {
         try {
-          val url = URL("http://$targetHost:${current.port}/v1/hello")
-          val conn = (url.openConnection() as HttpURLConnection).apply {
+          val pinnedTrustManager = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = Unit
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+              if (chain.isEmpty()) throw CertificateException("Empty server certificate chain")
+              val leaf = chain[0]
+              leaf.checkValidity()
+              val actualFp = Sha256.hashHex(leaf.publicKey.encoded)
+              if (!actualFp.equals(expectedFp, ignoreCase = true)) {
+                throw CertificateException("SPKI pin mismatch")
+              }
+            }
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+          }
+          val sslContext = SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf(pinnedTrustManager), SecureRandom())
+          }
+          val url = URL("https://$targetHost:${current.port}/v1/hello")
+          val conn = (url.openConnection() as HttpsURLConnection).apply {
+            sslSocketFactory = sslContext.socketFactory
+            hostnameVerifier = HostnameVerifier { hostname, _ -> hostname == targetHost }
             requestMethod = "GET"
-            connectTimeout = 1500
-            readTimeout = 1500
+            connectTimeout = 2000
+            readTimeout = 2000
           }
           val code = conn.responseCode
           val body = conn.inputStream.bufferedReader().use { it.readText() }
           conn.disconnect()
-          "HTTP $code ($targetHost): $body"
+          "HTTPS $code ($targetHost, SPKI pinned): $body"
         } catch (e: Exception) {
-          "Probe failed ($targetHost): ${e.message ?: e.javaClass.simpleName}"
+          "TLS probe failed ($targetHost): ${e.message ?: e.javaClass.simpleName}"
         }
       }
       helloProbeResult.value = result
@@ -115,21 +202,34 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     fallbackIp: String?,
     probe: String?,
     probing: Boolean,
+    authenticating: Boolean,
   ): HostUiState {
     val uptimeMs = if (snapshot.state == HostRuntimeState.RUNNING && snapshot.startedAtMs != null) {
       (nowMs - snapshot.startedAtMs).coerceAtLeast(0L)
     } else {
       0L
     }
+    val effectiveCurrentIp = snapshot.currentLanAddress ?: fallbackIp
     return HostUiState(
       runtimeState = snapshot.state,
-      address = snapshot.address ?: fallbackIp,
+      address = snapshot.address ?: effectiveCurrentIp,
+      currentLanAddress = effectiveCurrentIp,
+      networkChanged = snapshot.networkChanged,
       port = snapshot.port,
       uptimeFormatted = formatDuration(uptimeMs),
       isDebugBuild = snapshot.isDebugBuild,
       errorMessage = snapshot.errorMessage,
       helloProbeResult = probe,
       isProbingHello = probing,
+      tlsFingerprintHex = snapshot.tlsFingerprintHex,
+      receiptPublicKeyBase64Url = snapshot.receiptPublicKeyBase64Url,
+      pairingJoinCode = snapshot.pairingJoinCode,
+      verificationCode = snapshot.verificationCode,
+      joinQrUri = snapshot.joinQrUri,
+      isAdminPasswordConfigured = snapshot.isAdminPasswordConfigured,
+      isTeacherUnlocked = snapshot.isTeacherUnlocked,
+      adminAuthError = snapshot.adminAuthError,
+      isAuthenticatingAdmin = authenticating,
     )
   }
 

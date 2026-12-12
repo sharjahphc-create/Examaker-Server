@@ -9,6 +9,7 @@ import com.exammaker.engine.model.ErrorResponse
 import com.exammaker.engine.model.HeartbeatRequest
 import com.exammaker.engine.model.LifecycleBatchRequest
 import com.exammaker.engine.model.LoginRequest
+import com.exammaker.engine.model.StudentSession
 import com.exammaker.engine.model.SubmissionRequest
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -17,6 +18,7 @@ import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
@@ -31,7 +33,11 @@ import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.webSocket
+import io.ktor.util.AttributeKey
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
 import java.io.ByteArrayOutputStream
@@ -40,6 +46,17 @@ import kotlinx.serialization.SerializationException
 
 const val MAX_ANSWER_BODY_BYTES = 8 * 1024
 const val MAX_STANDARD_JSON_BODY_BYTES = 4 * 1024
+
+private val WS_AUTHORIZED_SESSION_KEY = AttributeKey<StudentSession>("wsAuthorizedSession")
+
+private val FORBIDDEN_TOKEN_QUERY_PARAMS = listOf(
+  "token",
+  "access_token",
+  "auth",
+  "authorization",
+  "sessionToken",
+  "bearer",
+)
 
 private fun payloadTooLargeException(maxBytes: Int): EngineException =
   EngineException(
@@ -104,15 +121,23 @@ private suspend fun <T> readBoundedJson(
 }
 
 /**
- * Configures the OpenAPI `api/openapi.yaml` student routes on Ktor.
+ * Configures the OpenAPI `api/openapi.yaml` student routes + WSS `/v1/live` on Ktor.
  * Contains NO exam rules (all domain logic lives in `:engine`) and NEVER logs tokens, PINs, or keys.
  */
 fun Application.configureExamMakerRoutes(
   engine: ExamEngine,
+  liveHub: LiveWebSocketHub = LiveWebSocketHub(engine),
   onStructuredLog: (String) -> Unit = {},
 ) {
   install(ContentNegotiation) {
     json(CanonicalJson.wireJson)
+  }
+
+  install(WebSockets) {
+    pingPeriodMillis = 15_000L
+    timeoutMillis = 30_000L
+    maxFrameSize = 4096L
+    masking = false
   }
 
   install(StatusPages) {
@@ -151,7 +176,7 @@ fun Application.configureExamMakerRoutes(
     } finally {
       val durationMs = (System.nanoTime() - startNs) / 1_000_000L
       val status = call.response.status()?.value ?: 0
-      // Structured log: method, path, status, latency ONLY (never headers, tokens, or bodies).
+      // Structured log: method, path, status, latency ONLY (never headers, query params, tokens, or bodies).
       onStructuredLog("${call.request.httpMethod.value} ${call.request.path()} -> $status (${durationMs}ms)")
     }
   }
@@ -230,16 +255,52 @@ fun Application.configureExamMakerRoutes(
       call.respond(HttpStatusCode.Accepted)
     }
 
-    // TODO(Milestone S3): Implement WSS /v1/live over TLS once TLS certificates are added in S3.
-    get("/v1/live") {
-      call.respond(
-        HttpStatusCode.NotImplemented,
-        ErrorResponse(
-          code = ErrorCode.NOT_FOUND,
-          message = "Live WebSocket (/v1/live) requires TLS and is planned for Milestone S3.",
-          retryable = false,
-        ),
-      )
+    val liveWsAuthPlugin = createRouteScopedPlugin("LiveWsAuth") {
+      onCall { call ->
+        if (FORBIDDEN_TOKEN_QUERY_PARAMS.any { !call.request.queryParameters[it].isNullOrBlank() }) {
+          call.respond(
+            HttpStatusCode.Unauthorized,
+            ErrorResponse(
+              code = ErrorCode.INVALID_CREDENTIALS,
+              message = "Tokens must be sent in the Authorization header, never in URLs.",
+              retryable = false,
+            ),
+          )
+          return@onCall
+        }
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val clientKey = call.request.origin.remoteHost
+        val authorizedSession = try {
+          engine.authorizeLiveWebSocket(auth, clientKey)
+        } catch (e: EngineException) {
+          e.retryAfterSeconds?.let { seconds ->
+            call.response.header(HttpHeaders.RetryAfter, seconds.toString())
+          }
+          call.respond(HttpStatusCode.fromValue(e.httpStatus), e.error)
+          return@onCall
+        }
+        call.attributes.put(WS_AUTHORIZED_SESSION_KEY, authorizedSession)
+      }
+    }
+
+    route("/v1/live") {
+      install(liveWsAuthPlugin)
+
+      webSocket {
+        val session = call.attributes[WS_AUTHORIZED_SESSION_KEY]
+        liveHub.handleConnection(session, this)
+      }
+
+      get {
+        call.respond(
+          HttpStatusCode.UpgradeRequired,
+          ErrorResponse(
+            code = ErrorCode.VALIDATION_FAILED,
+            message = "WebSocket upgrade required.",
+            retryable = false,
+          ),
+        )
+      }
     }
   }
 }

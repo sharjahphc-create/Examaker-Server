@@ -1203,4 +1203,186 @@ class ExamEngineTest {
     val afterUnlock = h.engine.login(LoginRequest("K7M2QX", "S1001", "482915", 1), lockIp)
     assertEquals("S1001", afterUnlock.student.studentId)
   }
+
+  // -------------------------------------------------------------------------
+  // S3 — Admin Password Setup / Lockout & WSS Live Authorization / Dispatch Tests
+  // -------------------------------------------------------------------------
+
+  @Test
+  fun `S3 first-run admin password setup, login, 5-attempt lockout, change, logout, and route separation`() {
+    val store = InMemoryExamStore()
+    val clock = MutableTestClock(1_765_526_000_000L)
+    val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = 1_000)
+    val engine = ExamEngine(
+      txRunner = store,
+      examRepository = store,
+      rosterRepository = store,
+      sessionRepository = store,
+      answerRepository = store,
+      submissionRepository = store,
+      auditRepository = store,
+      teacherAlertRepository = store,
+      lifecycleEventRepository = store,
+      adminCredentialRepository = store,
+      pinHasher = pinHasher,
+      receiptKeyProvider = InMemoryReceiptKeyProvider(),
+      clock = clock,
+      config = EngineSecurityConfig(
+        maxFailedPinAttempts = 5,
+        accountLockoutDurationMs = 5 * 60_000L,
+        maxFailedLoginsPerClientPerMinute = 50,
+        adminLoginMaxPerClientPerMinute = 50,
+      ),
+    )
+
+    assertFalse(engine.isAdminPasswordConfigured())
+
+    // Short password rejected
+    try {
+      engine.setupAdminPassword("short")
+      fail("Expected 422 VALIDATION_FAILED")
+    } catch (e: EngineException) {
+      assertEquals(422, e.httpStatus)
+      assertEquals(ErrorCode.VALIDATION_FAILED, e.error.code)
+    }
+
+    // Valid first-run setup configures password & returns admin token
+    val firstLogin = engine.setupAdminPassword("CorrectHorse99!")
+    assertTrue(engine.isAdminPasswordConfigured())
+
+    // Re-running setup without knowing existing password fails closed
+    try {
+      engine.setupAdminPassword("OverwriteAttempt99!")
+      fail("Expected 409 when admin password already set")
+    } catch (e: EngineException) {
+      assertEquals(409, e.httpStatus)
+    }
+
+    // Wrong password 5 times triggers ACCOUNT_LOCKED
+    repeat(4) {
+      try {
+        engine.loginAdmin("WrongPass123!", "127.0.0.1")
+        fail("Expected 401 INVALID_CREDENTIALS")
+      } catch (e: EngineException) {
+        assertEquals(401, e.httpStatus)
+        assertEquals(ErrorCode.INVALID_CREDENTIALS, e.error.code)
+      }
+    }
+    try {
+      engine.loginAdmin("WrongPass123!", "127.0.0.1")
+      fail("Expected 401 ACCOUNT_LOCKED")
+    } catch (e: EngineException) {
+      assertEquals(401, e.httpStatus)
+      assertEquals(ErrorCode.ACCOUNT_LOCKED, e.error.code)
+    }
+
+    // Even valid password rejected during lockout window
+    try {
+      engine.loginAdmin("CorrectHorse99!", "127.0.0.1")
+      fail("Expected ACCOUNT_LOCKED during cooldown")
+    } catch (e: EngineException) {
+      assertEquals(ErrorCode.ACCOUNT_LOCKED, e.error.code)
+    }
+
+    // Advance past 5-minute lockout -> login succeeds
+    clock.advanceByMs(5 * 60_000L + 1L)
+    val relogin = engine.loginAdmin("CorrectHorse99!", "127.0.0.1")
+    engine.changeAdminPassword(relogin.adminToken, "CorrectHorse99!", "UpdatedPass88!")
+
+    // Old password rejected, new password succeeds
+    try {
+      engine.loginAdmin("CorrectHorse99!", "127.0.0.1")
+      fail("Expected old password to be rejected")
+    } catch (e: EngineException) {
+      assertEquals(ErrorCode.INVALID_CREDENTIALS, e.error.code)
+    }
+    val afterChange = engine.loginAdmin("UpdatedPass88!", "127.0.0.1")
+
+    // Logout revokes the admin token
+    engine.logoutAdmin(afterChange.adminToken)
+    try {
+      engine.getAuditEntries(afterChange.adminToken)
+      fail("Expected revoked admin token to fail")
+    } catch (e: EngineException) {
+      assertEquals(401, e.httpStatus)
+      assertEquals(ErrorCode.SESSION_EXPIRED, e.error.code)
+    }
+
+    // Plaintext admin passwords must NEVER appear in audit logs
+    val auditSummary = engine.getAuditEntries(firstLogin.adminToken).joinToString("\n") { it.summary }
+    assertFalse(auditSummary.contains("CorrectHorse99!"))
+    assertFalse(auditSummary.contains("UpdatedPass88!"))
+    assertFalse(auditSummary.contains("WrongPass123!"))
+  }
+
+  @Test
+  fun `S3 authorizeLiveWebSocket rejects admin tokens with 403 and emits post-commit live events`() {
+    val events = mutableListOf<LiveDispatchEvent>()
+    val store = InMemoryExamStore()
+    val clock = MutableTestClock(1_765_526_000_000L)
+    val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = 1_000)
+
+    store.saveExamDefinition(
+      ExamDefinition(
+        examId = "exam_live",
+        title = "Live Test",
+        joinCode = "LIVE22",
+        defaultDurationMs = 3_600_000L,
+        questions = emptyList(),
+      ),
+    )
+    val salt = pinHasher.newSaltHex()
+    store.upsert(RosterEntry("S1001", "Sara", pinHasher.hashPin("482915", salt), salt))
+    store.saveAdminToken(AdminTokenRecord(TokenGenerator.hashTokenHex(adminRawToken), "teacher_01", clock.nowMs() + 3_600_000L))
+
+    val engine = ExamEngine(
+      txRunner = store,
+      examRepository = store,
+      rosterRepository = store,
+      sessionRepository = store,
+      answerRepository = store,
+      submissionRepository = store,
+      auditRepository = store,
+      teacherAlertRepository = store,
+      lifecycleEventRepository = store,
+      adminCredentialRepository = store,
+      pinHasher = pinHasher,
+      receiptKeyProvider = InMemoryReceiptKeyProvider(),
+      clock = clock,
+      onLiveEvent = { events.add(it) },
+    )
+
+    // Admin token rejected on WSS /v1/live with 403 FORBIDDEN
+    try {
+      engine.authorizeLiveWebSocket("Bearer $adminRawToken", "192.168.1.50")
+      fail("Expected 403 FORBIDDEN for admin token on /v1/live")
+    } catch (e: EngineException) {
+      assertEquals(403, e.httpStatus)
+      assertEquals(ErrorCode.FORBIDDEN, e.error.code)
+    }
+
+    // Student logs in and authorizes WS
+    val login1 = engine.login(LoginRequest("LIVE22", "S1001", "482915", 1), "192.168.1.51")
+    val session1 = engine.authorizeLiveWebSocket("Bearer ${login1.sessionToken}", "192.168.1.51")
+    assertEquals(login1.sessionId, session1.sessionId)
+    val initialMsgs = engine.buildLiveInitialMessages(session1)
+    assertEquals(2, initialMsgs.size)
+
+    // Exam lifecycle & extension emit live events
+    engine.startExam(adminRawToken)
+    engine.extendStudentDeadline(adminRawToken, "S1001", 60_000L)
+    engine.pauseExam(adminRawToken)
+    engine.resumeExam(adminRawToken)
+    engine.approveSessionReplacement(adminRawToken, "S1001")
+    val login2 = engine.login(LoginRequest("LIVE22", "S1001", "482915", 1), "192.168.1.52")
+    engine.reportNotMe("Bearer ${login2.sessionToken}")
+    engine.endExam(adminRawToken)
+
+    assertTrue(events.any { it is LiveDispatchEvent.ExamStatusBroadcast && it.status == ExamStatus.ACTIVE })
+    assertTrue(events.any { it is LiveDispatchEvent.ExamStatusBroadcast && it.status == ExamStatus.PAUSED })
+    assertTrue(events.any { it is LiveDispatchEvent.ExamStatusBroadcast && it.status == ExamStatus.ENDED })
+    assertTrue(events.any { it is LiveDispatchEvent.StudentDeadlineUpdated && it.studentId == "S1001" })
+    assertTrue(events.any { it is LiveDispatchEvent.SessionRevoked && it.sessionId == login1.sessionId && it.reason == SessionRevocationReason.REPLACED })
+    assertTrue(events.any { it is LiveDispatchEvent.SessionRevoked && it.sessionId == login2.sessionId && it.reason == SessionRevocationReason.NOT_ME })
+  }
 }

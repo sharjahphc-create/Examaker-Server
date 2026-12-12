@@ -1,5 +1,6 @@
 package com.exammaker.engine.policy
 
+import com.exammaker.engine.crypto.LoadedTlsKeyStore
 import java.util.concurrent.ConcurrentHashMap
 
 interface Clock {
@@ -121,14 +122,18 @@ data class EngineSecurityConfig(
   val loginMaxPerClientPerMinute: Int = 60,
   val helloMaxPerClientPerMinute: Int = 120,
   val answersMaxPerSessionPerMinute: Int = 240,
+  val wsConnectMaxPerClientPerMinute: Int = 60,
+  val adminLoginMaxPerClientPerMinute: Int = 15,
 )
 
 /**
- * Placeholder interface for Milestone S3 TLS certificate management.
- * TODO(Milestone S3): Implement with Android Keystore / BouncyCastle X.509 generation.
+ * TLS server certificate & private key provider for Milestone S3 HTTPS & WSS serving.
+ * Implementations MUST fail closed when persisted TLS material is missing or corrupted
+ * with [allowCreate] = false.
  */
 interface TlsCertificateProvider {
   fun spkiFingerprintHex(): String
+  fun loadOrCreateKeyStore(allowCreate: Boolean = true): LoadedTlsKeyStore
 }
 
 /**

@@ -51,8 +51,14 @@ class MainActivity : ComponentActivity() {
               permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
           },
+          onSetupAdminPassword = hostViewModel::setupAdminPassword,
+          onUnlockTeacher = hostViewModel::unlockTeacher,
+          onLockTeacher = hostViewModel::lockTeacher,
+          onClearAdminError = hostViewModel::clearAdminAuthError,
+          onUpdatePairingJoinCode = hostViewModel::updatePairingJoinCode,
           onStartServer = hostViewModel::onStartServerClicked,
           onStopServer = hostViewModel::onStopServerClicked,
+          onRebindServer = hostViewModel::onRebindServerClicked,
           onRefreshAddress = hostViewModel::refreshAddress,
           onProbeHello = hostViewModel::probeLocalHello,
         )

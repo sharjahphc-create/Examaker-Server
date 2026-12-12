@@ -2,7 +2,10 @@ package com.example.host.network
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -42,6 +45,49 @@ object LocalNetworkMonitor {
         ?.hostAddress
     } catch (_: Exception) {
       null
+    }
+  }
+
+  /**
+   * Registers a [ConnectivityManager.NetworkCallback] for Wi-Fi / Ethernet changes and invokes
+   * [onLanAddressChanged] with the latest resolved LAN IPv4 address (or null).
+   *
+   * Verification status: implemented, not device-tested on live Wi-Fi roam events.
+   */
+  fun registerNetworkChangeCallback(
+    context: Context,
+    onLanAddressChanged: (String?) -> Unit,
+  ): AutoCloseable {
+    val appContext = context.applicationContext
+    val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+      ?: return AutoCloseable {}
+    val request = NetworkRequest.Builder()
+      .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+      .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+      .build()
+    val callback = object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        onLanAddressChanged(resolveLocalLanIpv4Address(appContext))
+      }
+
+      override fun onLost(network: Network) {
+        onLanAddressChanged(resolveLocalLanIpv4Address(appContext))
+      }
+
+      override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+        onLanAddressChanged(resolveLocalLanIpv4Address(appContext))
+      }
+    }
+    return try {
+      cm.registerNetworkCallback(request, callback)
+      AutoCloseable {
+        try {
+          cm.unregisterNetworkCallback(callback)
+        } catch (_: Exception) {
+        }
+      }
+    } catch (_: Exception) {
+      AutoCloseable {}
     }
   }
 }
