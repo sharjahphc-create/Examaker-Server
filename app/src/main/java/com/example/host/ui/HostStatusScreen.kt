@@ -99,6 +99,11 @@ fun HostStatusScreen(
   onRebindServer: () -> Unit,
   onRefreshAddress: () -> Unit,
   onProbeHello: () -> Unit,
+  onRunIntegrityCheck: () -> Unit = {},
+  onSelectBackupFolder: () -> Unit = {},
+  onArmAutoBackupPassphrase: (String) -> Unit = {},
+  onExportBackupNow: (String) -> Unit = {},
+  onRestoreBackup: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val isDark = isSystemInDarkTheme()
@@ -161,6 +166,11 @@ fun HostStatusScreen(
         // Security notice banner (honest TLS + SPKI pinning state)
         SecurityModeBanner(isDark = isDark)
 
+        // SQLite WAL integrity & cold-start recovery report banner (Milestone S4)
+        state.recoveryReport?.let { report ->
+          RecoveryIntegrityBanner(report = report, isDark = isDark)
+        }
+
         // Network address changed warning banner (if Wi-Fi/LAN IP changes while serving)
         if (state.networkChanged) {
           NetworkChangedWarningBanner(
@@ -219,6 +229,16 @@ fun HostStatusScreen(
           JoinQrAndVerificationCard(
             state = state,
             onUpdatePairingJoinCode = onUpdatePairingJoinCode,
+          )
+
+          PersistenceBackupCard(
+            state = state,
+            isRunning = isRunning,
+            onRunIntegrityCheck = onRunIntegrityCheck,
+            onSelectBackupFolder = onSelectBackupFolder,
+            onArmAutoBackupPassphrase = onArmAutoBackupPassphrase,
+            onExportBackupNow = onExportBackupNow,
+            onRestoreBackup = onRestoreBackup,
           )
         }
 

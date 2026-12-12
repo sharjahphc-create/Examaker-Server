@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.security.NetworkSecurityPolicy
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -16,6 +17,9 @@ import com.example.host.service.HostRuntimeState
 import com.example.host.ui.HostStatusScreen
 import com.example.host.ui.HostUiState
 import com.example.ui.theme.ExamMakerHostTheme
+import com.exammaker.engine.backup.RecoveryReport
+import com.exammaker.engine.model.AuditChainVerificationResult
+import com.exammaker.engine.model.ExamStatus
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -164,5 +168,75 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("qr_verification_notice").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithTag("server_toggle_button").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithText("192.168.1.20").performScrollTo().assertIsDisplayed()
+  }
+
+  @Test
+  fun `S4 recovery banner and encrypted backup card validate passphrase and disable restore while running`() {
+    var exportedPassphrase: String? = null
+    val report = RecoveryReport(
+      cleanShutdown = false,
+      sqliteIntegrityOk = true,
+      sqliteIntegrityDetail = "ok",
+      foreignKeyCheckOk = true,
+      auditChainResult = AuditChainVerificationResult(valid = true, checkedEntries = 7),
+      examId = "exam_wal_2026",
+      examTitle = "Chemistry Final",
+      examStatus = ExamStatus.ACTIVE,
+      rosterCount = 25,
+      sessionCount = 20,
+      answerEventCount = 142,
+      submissionCount = 12,
+      auditEntryCount = 7,
+      recoveredAtMs = 1_765_526_000_000L,
+      issues = emptyList(),
+    )
+    composeTestRule.setContent {
+      ExamMakerHostTheme {
+        HostStatusScreen(
+          state = HostUiState(
+            runtimeState = HostRuntimeState.RUNNING,
+            address = "192.168.1.20",
+            port = 8443,
+            isAdminPasswordConfigured = true,
+            isTeacherUnlocked = true,
+            persistenceReady = true,
+            recoveryReport = report,
+          ),
+          needsNotificationPermission = false,
+          onRequestNotificationPermission = {},
+          onSetupAdminPassword = {},
+          onUnlockTeacher = {},
+          onLockTeacher = {},
+          onClearAdminError = {},
+          onUpdatePairingJoinCode = {},
+          onStartServer = {},
+          onStopServer = {},
+          onRebindServer = {},
+          onRefreshAddress = {},
+          onProbeHello = {},
+          onExportBackupNow = { exportedPassphrase = it },
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("recovery_integrity_banner").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Recovered After Unclean Stop").assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("persistence_backup_card").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("backup_passphrase_warning").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithTag("restore_backup_button").performScrollTo().assertIsNotEnabled()
+
+    // Short passphrase rejected locally before launching SAF picker
+    composeTestRule.onNodeWithTag("backup_passphrase_input").performScrollTo().performTextInput("12345")
+    composeTestRule.onNodeWithTag("export_backup_now_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("backup_error_text").performScrollTo().assertIsDisplayed()
+    assertEquals(null, exportedPassphrase)
+
+    // Completing passphrase >= 8 chars dispatches export callback
+    composeTestRule.onNodeWithTag("backup_passphrase_input").performScrollTo().performTextInput("6789")
+    composeTestRule.onNodeWithTag("export_backup_now_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals("123456789", exportedPassphrase)
   }
 }

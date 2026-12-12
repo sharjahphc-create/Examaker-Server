@@ -1,13 +1,17 @@
 package com.example.host.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.host.network.LocalNetworkMonitor
+import com.example.host.persistence.ExamHostDatabase
 import com.example.host.server.ExamHttpServer
+import com.example.host.service.BackupHistorySummary
 import com.example.host.service.HostController
 import com.example.host.service.HostRuntimeState
 import com.example.host.service.ServerStatusSnapshot
+import com.exammaker.engine.backup.RecoveryReport
 import com.exammaker.engine.crypto.Sha256
 import java.net.URL
 import java.security.SecureRandom
@@ -48,6 +52,16 @@ data class HostUiState(
   val isTeacherUnlocked: Boolean = false,
   val adminAuthError: String? = null,
   val isAuthenticatingAdmin: Boolean = false,
+  // Milestone S4 — Persistence, Recovery & Encrypted Backups
+  val persistenceReady: Boolean = false,
+  val databaseSchemaVersion: Int = ExamHostDatabase.CURRENT_VERSION,
+  val recoveryReport: RecoveryReport? = null,
+  val backupFolderUri: String? = null,
+  val hasAutoBackupPassphrase: Boolean = false,
+  val lastBackupMessage: String? = null,
+  val backupErrorMessage: String? = null,
+  val recentBackups: List<BackupHistorySummary> = emptyList(),
+  val isBackupBusy: Boolean = false,
 )
 
 class HostViewModel(application: Application) : AndroidViewModel(application) {
@@ -56,15 +70,18 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   private val helloProbeResult = MutableStateFlow<String?>(null)
   private val isProbingHello = MutableStateFlow(false)
   private val isAuthenticatingAdmin = MutableStateFlow(false)
+  private val isBackupBusy = MutableStateFlow(false)
 
   val uiState: StateFlow<HostUiState> = combine(
     HostController.status,
     nowTickMs,
     detectedLanIp,
     helloProbeResult,
-    combine(isProbingHello, isAuthenticatingAdmin) { probing, auth -> probing to auth },
+    combine(isProbingHello, isAuthenticatingAdmin, isBackupBusy) { probing, auth, backup ->
+      Triple(probing, auth, backup)
+    },
   ) { snapshot, nowMs, fallbackIp, probe, flags ->
-    buildUiState(snapshot, nowMs, fallbackIp, probe, flags.first, flags.second)
+    buildUiState(snapshot, nowMs, fallbackIp, probe, flags.first, flags.second, flags.third)
   }.stateIn(
     scope = viewModelScope,
     started = SharingStarted.WhileSubscribed(5_000L),
@@ -75,11 +92,14 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       probe = null,
       probing = false,
       authenticating = false,
+      backupBusy = false,
     ),
   )
 
   init {
-    HostController.initialize(application)
+    viewModelScope.launch(Dispatchers.IO) {
+      HostController.initialize(getApplication())
+    }
     viewModelScope.launch {
       while (isActive) {
         nowTickMs.value = System.currentTimeMillis()
@@ -150,6 +170,50 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     HostController.onNetworkLanAddressChanged(ip)
   }
 
+  fun runIntegrityCheckNow() {
+    viewModelScope.launch {
+      isBackupBusy.value = true
+      withContext(Dispatchers.IO) {
+        HostController.runIntegrityCheckNow(getApplication())
+      }
+      isBackupBusy.value = false
+    }
+  }
+
+  fun onAutoBackupFolderSelected(uri: Uri?) {
+    viewModelScope.launch {
+      isBackupBusy.value = true
+      withContext(Dispatchers.IO) {
+        HostController.saveAutoBackupFolderUri(getApplication(), uri?.toString())
+      }
+      isBackupBusy.value = false
+    }
+  }
+
+  fun onArmAutoBackupPassphrase(passphrase: String) {
+    HostController.setAutoBackupPassphrase(passphrase)
+  }
+
+  fun onExportBackupUriSelected(uri: Uri, passphrase: String) {
+    viewModelScope.launch {
+      isBackupBusy.value = true
+      withContext(Dispatchers.IO) {
+        HostController.exportBackupToUri(getApplication(), uri, passphrase)
+      }
+      isBackupBusy.value = false
+    }
+  }
+
+  fun onRestoreBackupUriSelected(uri: Uri, passphrase: String) {
+    viewModelScope.launch {
+      isBackupBusy.value = true
+      withContext(Dispatchers.IO) {
+        HostController.restoreBackupFromUri(getApplication(), uri, passphrase)
+      }
+      isBackupBusy.value = false
+    }
+  }
+
   fun probeLocalHello() {
     val current = uiState.value
     if (current.runtimeState != HostRuntimeState.RUNNING) return
@@ -203,6 +267,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     probe: String?,
     probing: Boolean,
     authenticating: Boolean,
+    backupBusy: Boolean,
   ): HostUiState {
     val uptimeMs = if (snapshot.state == HostRuntimeState.RUNNING && snapshot.startedAtMs != null) {
       (nowMs - snapshot.startedAtMs).coerceAtLeast(0L)
@@ -230,6 +295,15 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       isTeacherUnlocked = snapshot.isTeacherUnlocked,
       adminAuthError = snapshot.adminAuthError,
       isAuthenticatingAdmin = authenticating,
+      persistenceReady = snapshot.persistenceReady,
+      databaseSchemaVersion = snapshot.databaseSchemaVersion,
+      recoveryReport = snapshot.recoveryReport,
+      backupFolderUri = snapshot.backupFolderUri,
+      hasAutoBackupPassphrase = snapshot.hasAutoBackupPassphrase,
+      lastBackupMessage = snapshot.lastBackupMessage,
+      backupErrorMessage = snapshot.backupErrorMessage,
+      recentBackups = snapshot.recentBackups,
+      isBackupBusy = backupBusy,
     )
   }
 

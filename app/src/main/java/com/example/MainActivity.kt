@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -17,7 +18,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.host.service.HostController
+import com.example.host.backup.SafBackupManager
 import com.example.host.ui.HostStatusScreen
 import com.example.host.ui.HostViewModel
 import com.example.ui.theme.ExamMakerHostTheme
@@ -25,7 +26,6 @@ import com.example.ui.theme.ExamMakerHostTheme
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    HostController.initialize(this)
     enableEdgeToEdge()
     setContent {
       ExamMakerHostTheme {
@@ -36,11 +36,46 @@ class MainActivity : ComponentActivity() {
         var hasNotificationPermission by remember {
           mutableStateOf(checkNotificationPermission(context))
         }
+        var pendingBackupPassphrase by remember { mutableStateOf("") }
 
         val permissionLauncher = rememberLauncherForActivityResult(
           contract = ActivityResultContracts.RequestPermission(),
         ) { granted ->
           hasNotificationPermission = granted || checkNotificationPermission(context)
+        }
+
+        val backupFolderLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.OpenDocumentTree(),
+        ) { treeUri ->
+          if (treeUri != null) {
+            runCatching {
+              context.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+              )
+            }
+            hostViewModel.onAutoBackupFolderSelected(treeUri)
+          }
+        }
+
+        val exportBackupLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.CreateDocument(SafBackupManager.BACKUP_MIME_TYPE),
+        ) { targetUri ->
+          val passphrase = pendingBackupPassphrase
+          pendingBackupPassphrase = ""
+          if (targetUri != null && passphrase.isNotEmpty()) {
+            hostViewModel.onExportBackupUriSelected(targetUri, passphrase)
+          }
+        }
+
+        val restoreBackupLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.OpenDocument(),
+        ) { sourceUri ->
+          val passphrase = pendingBackupPassphrase
+          pendingBackupPassphrase = ""
+          if (sourceUri != null && passphrase.isNotEmpty()) {
+            hostViewModel.onRestoreBackupUriSelected(sourceUri, passphrase)
+          }
         }
 
         HostStatusScreen(
@@ -61,6 +96,17 @@ class MainActivity : ComponentActivity() {
           onRebindServer = hostViewModel::onRebindServerClicked,
           onRefreshAddress = hostViewModel::refreshAddress,
           onProbeHello = hostViewModel::probeLocalHello,
+          onRunIntegrityCheck = hostViewModel::runIntegrityCheckNow,
+          onSelectBackupFolder = { backupFolderLauncher.launch(null) },
+          onArmAutoBackupPassphrase = hostViewModel::onArmAutoBackupPassphrase,
+          onExportBackupNow = { passphrase ->
+            pendingBackupPassphrase = passphrase
+            exportBackupLauncher.launch(SafBackupManager.defaultBackupFileName("export"))
+          },
+          onRestoreBackup = { passphrase ->
+            pendingBackupPassphrase = passphrase
+            restoreBackupLauncher.launch(arrayOf("*/*"))
+          },
         )
       }
     }

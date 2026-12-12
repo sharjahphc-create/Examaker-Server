@@ -88,6 +88,25 @@ interface AdminCredentialRepository {
   fun saveAdminPasswordRecord(record: AdminPasswordRecord)
 }
 
+interface BackupSnapshotPort {
+  fun exportAllAnswerEvents(): List<CommittedAnswerEvent>
+  fun exportAllAcceptedAnswers(): Map<Pair<String, String>, List<AcceptedAnswer>>
+  fun exportAllSubmissions(): List<SubmissionRecord>
+  fun exportAllLifecycleEvents(): List<RecordedLifecycleEvent>
+  fun replaceAllExamDataFromBackup(
+    examDefinition: ExamDefinition?,
+    runtimeState: ExamRuntimeState,
+    roster: List<RosterEntry>,
+    sessions: List<StudentSession>,
+    answerEvents: List<CommittedAnswerEvent>,
+    acceptedAnswers: Map<Pair<String, String>, List<AcceptedAnswer>>,
+    submissions: List<SubmissionRecord>,
+    auditEntries: List<AuditEntry>,
+    alerts: List<TeacherAlert>,
+    lifecycleEvents: List<RecordedLifecycleEvent>,
+  )
+}
+
 object AuditChainHasher {
   val GENESIS_HASH_HEX: String = "0".repeat(64)
 

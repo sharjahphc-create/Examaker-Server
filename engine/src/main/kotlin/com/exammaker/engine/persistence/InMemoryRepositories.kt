@@ -32,7 +32,8 @@ class InMemoryExamStore :
   AuditRepository,
   TeacherAlertRepository,
   LifecycleEventRepository,
-  AdminCredentialRepository {
+  AdminCredentialRepository,
+  BackupSnapshotPort {
 
   private val lock = ReentrantLock()
 
@@ -363,5 +364,61 @@ class InMemoryExamStore :
 
   override fun saveAdminPasswordRecord(record: AdminPasswordRecord) = lock.withLock {
     adminPasswordRecord = record
+  }
+
+  override fun exportAllAnswerEvents(): List<CommittedAnswerEvent> = lock.withLock {
+    answerHistory.toList()
+  }
+
+  override fun exportAllAcceptedAnswers(): Map<Pair<String, String>, List<AcceptedAnswer>> = lock.withLock {
+    acceptedAnswers.mapValues { (_, v) -> v.values.toList() }
+  }
+
+  override fun exportAllSubmissions(): List<SubmissionRecord> = lock.withLock {
+    submissions.values.toList()
+  }
+
+  override fun exportAllLifecycleEvents(): List<RecordedLifecycleEvent> = lock.withLock {
+    lifecycleEvents.values.toList()
+  }
+
+  override fun replaceAllExamDataFromBackup(
+    examDefinition: ExamDefinition?,
+    runtimeState: ExamRuntimeState,
+    roster: List<RosterEntry>,
+    sessions: List<StudentSession>,
+    answerEvents: List<CommittedAnswerEvent>,
+    acceptedAnswers: Map<Pair<String, String>, List<AcceptedAnswer>>,
+    submissions: List<SubmissionRecord>,
+    auditEntries: List<AuditEntry>,
+    alerts: List<TeacherAlert>,
+    lifecycleEvents: List<RecordedLifecycleEvent>,
+  ) = lock.withLock {
+    this.examDefinition = examDefinition
+    this.runtimeState = runtimeState
+    this.roster.clear()
+    roster.forEach { this.roster[it.studentId] = it }
+    this.sessionsById.clear()
+    sessions.forEach { this.sessionsById[it.sessionId] = it }
+    this.committedEvents.clear()
+    this.answerHistory.clear()
+    answerEvents.forEach { ev ->
+      this.committedEvents[ev.sessionId to ev.eventId] = ev
+      this.answerHistory.add(ev)
+    }
+    this.acceptedAnswers.clear()
+    acceptedAnswers.forEach { (key, list) ->
+      val map = LinkedHashMap<String, AcceptedAnswer>()
+      list.forEach { map[it.questionId] = it }
+      this.acceptedAnswers[key] = map
+    }
+    this.submissions.clear()
+    submissions.forEach { this.submissions[it.examId to it.studentId] = it }
+    this.auditEntries.clear()
+    this.auditEntries.addAll(auditEntries.sortedBy { it.index })
+    this.teacherAlerts.clear()
+    alerts.forEach { this.teacherAlerts[it.alertId] = it }
+    this.lifecycleEvents.clear()
+    lifecycleEvents.forEach { this.lifecycleEvents[it.sessionId to it.eventId] = it }
   }
 }

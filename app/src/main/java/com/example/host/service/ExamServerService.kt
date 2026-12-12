@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -15,15 +16,25 @@ import androidx.core.app.NotificationCompat
 import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
+import com.example.host.backup.SafBackupManager
 import com.example.host.crypto.AndroidKeystoreReceiptKeyProvider
 import com.example.host.crypto.AndroidKeystoreTlsCertificateProvider
 import com.example.host.crypto.FileAdminPasswordStore
 import com.example.host.network.LocalNetworkMonitor
+import com.example.host.persistence.ActiveExamMigrationBlockedException
+import com.example.host.persistence.BackupHistoryEntity
+import com.example.host.persistence.ExamHostDatabase
+import com.example.host.persistence.RoomExamStore
 import com.example.host.server.ExamHttpServer
 import com.example.host.server.LiveWebSocketHub
 import com.example.host.server.TransportMode
 import com.exammaker.engine.EngineException
 import com.exammaker.engine.ExamEngine
+import com.exammaker.engine.backup.BackupCodec
+import com.exammaker.engine.backup.BackupExportResult
+import com.exammaker.engine.backup.BackupRestoreResult
+import com.exammaker.engine.backup.ExamBackupService
+import com.exammaker.engine.backup.RecoveryReport
 import com.exammaker.engine.crypto.Ed25519KeyPair
 import com.exammaker.engine.crypto.JoinQrUri
 import com.exammaker.engine.crypto.LoadedTlsKeyStore
@@ -32,19 +43,18 @@ import com.exammaker.engine.crypto.ReceiptKeyException
 import com.exammaker.engine.crypto.ReceiptKeyProvider
 import com.exammaker.engine.crypto.TlsException
 import com.exammaker.engine.crypto.VerificationCode
-import com.exammaker.engine.model.AdminPasswordRecord
-import com.exammaker.engine.model.AdminTokenRecord
 import com.exammaker.engine.model.ExamStatus
-import com.exammaker.engine.persistence.AdminCredentialRepository
-import com.exammaker.engine.persistence.InMemoryExamStore
 import com.exammaker.engine.policy.TlsCertificateProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -55,6 +65,17 @@ enum class HostRuntimeState {
   STOPPING,
   ERROR,
 }
+
+data class BackupHistorySummary(
+  val id: Long,
+  val createdAtMs: Long,
+  val kind: String,
+  val destinationLabel: String,
+  val payloadSha256Hex: String,
+  val sizeBytes: Long,
+  val success: Boolean,
+  val detail: String,
+)
 
 data class ServerStatusSnapshot(
   val state: HostRuntimeState = HostRuntimeState.STOPPED,
@@ -73,25 +94,51 @@ data class ServerStatusSnapshot(
   val isTeacherUnlocked: Boolean = false,
   val adminAuthError: String? = null,
   val errorMessage: String? = null,
+  // Milestone S4 — Persistence, Recovery & Encrypted Backups
+  val persistenceReady: Boolean = false,
+  val databaseSchemaVersion: Int = ExamHostDatabase.CURRENT_VERSION,
+  val recoveryReport: RecoveryReport? = null,
+  val backupFolderUri: String? = null,
+  val hasAutoBackupPassphrase: Boolean = false,
+  val lastBackupMessage: String? = null,
+  val backupErrorMessage: String? = null,
+  val recentBackups: List<BackupHistorySummary> = emptyList(),
 )
 
 /**
- * Holds the process-scoped server engine, Keystore providers, live WebSocket hub,
- * and reactive host status snapshot.
- *
- * TODO(Milestone S4): Replace [InMemoryExamStore] with SQLite WAL persistence and crash recovery.
+ * Holds the process-scoped Room/SQLite WAL store, pure-JVM ExamEngine, encrypted backup service,
+ * Android Keystore key providers, live WebSocket hub, and reactive host status snapshot.
  */
 object HostController {
   const val DEFAULT_PAIRING_JOIN_CODE = "EXM843"
+  const val AUTO_BACKUP_INTERVAL_MS = 5 * 60_000L
 
-  private val store = InMemoryExamStore()
   private val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = 20_000)
 
   @Volatile
   private var adminPasswordStore: FileAdminPasswordStore? = null
 
   @Volatile
+  private var database: ExamHostDatabase? = null
+
+  @Volatile
+  private var roomStore: RoomExamStore? = null
+
+  @Volatile
+  private var engineInstance: ExamEngine? = null
+
+  @Volatile
+  private var backupServiceInstance: ExamBackupService? = null
+
+  @Volatile
   private var activeAdminToken: String? = null
+
+  /**
+   * Teacher's in-memory backup passphrase for automatic periodic & final SAF backups.
+   * Never persisted to disk or logged. Cleared when teacher locks controls.
+   */
+  @Volatile
+  private var inMemoryAutoBackupPassphrase: String? = null
 
   private class ContextBoundReceiptKeyProvider : ReceiptKeyProvider {
     @Volatile
@@ -120,53 +167,32 @@ object HostController {
     }
   }
 
-  private val adminCredentialRepository = object : AdminCredentialRepository {
-    override fun findAdminByTokenHash(tokenHashHex: String): AdminTokenRecord? =
-      store.findAdminByTokenHash(tokenHashHex)
-
-    override fun saveAdminToken(tokenRecord: AdminTokenRecord) {
-      store.saveAdminToken(tokenRecord)
-    }
-
-    override fun revokeAdminToken(tokenHashHex: String) {
-      store.revokeAdminToken(tokenHashHex)
-    }
-
-    override fun getAdminPasswordRecord(): AdminPasswordRecord? =
-      adminPasswordStore?.read() ?: store.getAdminPasswordRecord()
-
-    override fun saveAdminPasswordRecord(record: AdminPasswordRecord) {
-      store.saveAdminPasswordRecord(record)
-      adminPasswordStore?.write(record)
-    }
-  }
-
   private val receiptKeyProviderProxy = ContextBoundReceiptKeyProvider()
   private val tlsCertificateProviderProxy = ContextBoundTlsCertificateProvider()
 
-  val liveHub: LiveWebSocketHub = LiveWebSocketHub({ engine })
+  val liveHub: LiveWebSocketHub = LiveWebSocketHub({ requireEngine() })
 
-  val engine: ExamEngine = ExamEngine(
-    txRunner = store,
-    examRepository = store,
-    rosterRepository = store,
-    sessionRepository = store,
-    answerRepository = store,
-    submissionRepository = store,
-    auditRepository = store,
-    teacherAlertRepository = store,
-    lifecycleEventRepository = store,
-    adminCredentialRepository = adminCredentialRepository,
-    pinHasher = pinHasher,
-    receiptKeyProvider = receiptKeyProviderProxy,
-    onLiveEvent = { event -> liveHub.dispatch(event) },
-  )
+  val engine: ExamEngine
+    get() = requireEngine()
 
   private val _status = MutableStateFlow(ServerStatusSnapshot())
   val status: StateFlow<ServerStatusSnapshot> = _status.asStateFlow()
 
   internal fun tlsProvider(): TlsCertificateProvider = tlsCertificateProviderProxy
 
+  private fun requireEngine(): ExamEngine =
+    engineInstance ?: throw IllegalStateException("HostController must be initialized before accessing ExamEngine.")
+
+  private fun requireRoomStore(): RoomExamStore =
+    roomStore ?: throw IllegalStateException("HostController RoomExamStore is not initialized yet.")
+
+  private fun requireBackupService(): ExamBackupService =
+    backupServiceInstance ?: throw IllegalStateException("HostController ExamBackupService is not initialized yet.")
+
+  /**
+   * Initializes app-private SQLite WAL storage, Keystore providers, startup integrity checks,
+   * and recovery report. Must be called from a background/IO thread (never Android main thread).
+   */
   @Synchronized
   fun initialize(context: Context) {
     val appCtx = context.applicationContext
@@ -180,6 +206,55 @@ object HostController {
       adminPasswordStore = FileAdminPasswordStore(appCtx)
     }
 
+    if (roomStore == null) {
+      try {
+        val db = ExamHostDatabase.openPersistent(appCtx)
+        val pwStore = checkNotNull(adminPasswordStore)
+        val store = RoomExamStore(
+          database = db,
+          adminPasswordReader = { pwStore.read() },
+          adminPasswordWriter = { pwStore.write(it) },
+        )
+        database = db
+        roomStore = store
+        engineInstance = ExamEngine(
+          txRunner = store,
+          examRepository = store,
+          rosterRepository = store,
+          sessionRepository = store,
+          answerRepository = store,
+          submissionRepository = store,
+          auditRepository = store,
+          teacherAlertRepository = store,
+          lifecycleEventRepository = store,
+          adminCredentialRepository = store,
+          pinHasher = pinHasher,
+          receiptKeyProvider = receiptKeyProviderProxy,
+          onLiveEvent = { event -> liveHub.dispatch(event) },
+        )
+        backupServiceInstance = ExamBackupService(
+          txRunner = store,
+          examRepository = store,
+          rosterRepository = store,
+          sessionRepository = store,
+          submissionRepository = store,
+          auditRepository = store,
+          teacherAlertRepository = store,
+          lifecycleEventRepository = store,
+          snapshotPort = store,
+        )
+      } catch (e: ActiveExamMigrationBlockedException) {
+        reportCriticalFailure(e.message ?: "Database migration blocked while exam is active.")
+        return
+      } catch (e: Exception) {
+        reportCriticalFailure("Database startup failed (fail-closed): ${e.message ?: e.javaClass.simpleName}")
+        return
+      }
+    }
+
+    val store = requireRoomStore()
+    val eng = requireEngine()
+
     var pk: String? = _status.value.receiptPublicKeyBase64Url
     var fp: String? = _status.value.tlsFingerprintHex
 
@@ -188,7 +263,7 @@ object HostController {
       try {
         pk = rProvider.getOrCreateKeyPair(allowCreate = false).publicKeyBase64Url()
       } catch (e: ReceiptKeyException) {
-        reportSecurityKeyFailure("Signing key error (fail-closed): ${e.message}")
+        reportCriticalFailure("Signing key error (fail-closed): ${e.message}")
       }
     }
 
@@ -197,21 +272,46 @@ object HostController {
       try {
         fp = tProvider.loadOrCreateKeyStore(allowCreate = false).spkiFingerprintHex
       } catch (e: TlsException) {
-        reportSecurityKeyFailure("TLS certificate error (fail-closed): ${e.message}")
+        reportCriticalFailure("TLS certificate error (fail-closed): ${e.message}")
       }
     }
 
-    val configured = engine.isAdminPasswordConfigured()
+    val report = store.runIntegrityAndRecoveryCheck()
+    val configured = eng.isAdminPasswordConfigured()
     val detectedIp = LocalNetworkMonitor.resolveLocalLanIpv4Address(appCtx)
     val effectiveCode = store.getExamDefinition()?.joinCode ?: _status.value.pairingJoinCode
-    _status.value = rebuildDerivedPairing(_status.value.copy(
-      currentLanAddress = detectedIp ?: _status.value.currentLanAddress,
-      receiptPublicKeyBase64Url = pk,
-      tlsFingerprintHex = fp,
-      pairingJoinCode = effectiveCode,
-      isAdminPasswordConfigured = configured,
-      isTeacherUnlocked = activeAdminToken != null,
-    ))
+    val savedFolderUri = store.getBackupTreeUri()
+    val history = store.listRecentBackupHistory().map { it.toSummary() }
+
+    val existingState = _status.value
+    val nextState = if (!report.isHealthy) {
+      HostRuntimeState.ERROR
+    } else {
+      existingState.state
+    }
+    val nextError = if (!report.isHealthy) {
+      "Database integrity check failed (fail-closed): ${report.issues.joinToString("; ")}"
+    } else {
+      existingState.errorMessage
+    }
+
+    _status.value = rebuildDerivedPairing(
+      existingState.copy(
+        state = nextState,
+        errorMessage = nextError,
+        currentLanAddress = detectedIp ?: existingState.currentLanAddress,
+        receiptPublicKeyBase64Url = pk,
+        tlsFingerprintHex = fp,
+        pairingJoinCode = effectiveCode,
+        isAdminPasswordConfigured = configured,
+        isTeacherUnlocked = activeAdminToken != null,
+        persistenceReady = true,
+        recoveryReport = report,
+        backupFolderUri = savedFolderUri,
+        hasAutoBackupPassphrase = !inMemoryAutoBackupPassphrase.isNullOrEmpty(),
+        recentBackups = history,
+      ),
+    )
   }
 
   /**
@@ -220,6 +320,7 @@ object HostController {
    */
   fun ensureSecurityMaterialReady(context: Context): Pair<String, String> {
     initialize(context)
+    val store = requireRoomStore()
     val examStatus = store.getRuntimeState().status
     val allowCreateReceipt = examStatus == ExamStatus.NOT_STARTED
     val pk = receiptKeyProviderProxy.getOrCreateKeyPair(allowCreate = allowCreateReceipt).publicKeyBase64Url()
@@ -236,10 +337,179 @@ object HostController {
     return fp to pk
   }
 
+  fun runIntegrityCheckNow(context: Context): RecoveryReport {
+    initialize(context)
+    val store = requireRoomStore()
+    val report = store.runIntegrityAndRecoveryCheck()
+    val history = store.listRecentBackupHistory().map { it.toSummary() }
+    val current = _status.value
+    _status.value = current.copy(
+      recoveryReport = report,
+      recentBackups = history,
+      state = if (!report.isHealthy) HostRuntimeState.ERROR else current.state,
+      errorMessage = if (!report.isHealthy) {
+        "Integrity check failed: ${report.issues.joinToString("; ")}"
+      } else if (current.state == HostRuntimeState.ERROR) {
+        current.errorMessage
+      } else {
+        null
+      },
+    )
+    return report
+  }
+
+  fun markServerRunningUncleanFlag() {
+    roomStore?.markServerRunningUncleanFlag()
+  }
+
+  fun checkpointAndMarkCleanShutdown() {
+    val store = roomStore ?: return
+    store.checkpointAndMarkCleanShutdown()
+    val report = store.runIntegrityAndRecoveryCheck()
+    _status.value = _status.value.copy(
+      recoveryReport = report,
+      recentBackups = store.listRecentBackupHistory().map { it.toSummary() },
+    )
+  }
+
+  fun saveAutoBackupFolderUri(context: Context, uriString: String?) {
+    initialize(context)
+    val store = requireRoomStore()
+    store.saveBackupTreeUri(uriString)
+    _status.value = _status.value.copy(
+      backupFolderUri = uriString,
+      backupErrorMessage = null,
+      lastBackupMessage = if (uriString != null) "Automatic backup folder selected." else "Automatic backup folder cleared.",
+    )
+  }
+
+  fun setAutoBackupPassphrase(passphrase: String): Boolean {
+    if (passphrase.length < BackupCodec.MIN_PASSPHRASE_LENGTH) {
+      _status.value = _status.value.copy(
+        backupErrorMessage = "Backup passphrase must be at least ${BackupCodec.MIN_PASSPHRASE_LENGTH} characters.",
+      )
+      return false
+    }
+    inMemoryAutoBackupPassphrase = passphrase
+    _status.value = _status.value.copy(
+      hasAutoBackupPassphrase = true,
+      backupErrorMessage = null,
+      lastBackupMessage = "Session backup passphrase armed in memory (never written to disk).",
+    )
+    return true
+  }
+
+  fun clearAutoBackupPassphrase() {
+    inMemoryAutoBackupPassphrase = null
+    _status.value = _status.value.copy(
+      hasAutoBackupPassphrase = false,
+    )
+  }
+
+  fun exportBackupToUri(context: Context, uri: Uri, passphrase: String): Result<BackupExportResult> {
+    initialize(context)
+    if (activeAdminToken == null) {
+      return Result.failure(IllegalStateException("Unlock teacher controls before exporting a backup."))
+    }
+    val store = requireRoomStore()
+    val service = requireBackupService()
+    return runCatching {
+      SafBackupManager.exportEncryptedBackupToUri(
+        context = context,
+        targetUri = uri,
+        passphrase = passphrase,
+        backupService = service,
+        roomStore = store,
+        reason = "MANUAL_EXPORT",
+      )
+    }.onSuccess { res ->
+      _status.value = _status.value.copy(
+        lastBackupMessage = "Encrypted backup saved (${res.encryptedBytes.size} bytes, SHA-256 ${res.payloadSha256Hex.take(12)}).",
+        backupErrorMessage = null,
+        recentBackups = store.listRecentBackupHistory().map { it.toSummary() },
+      )
+    }.onFailure { err ->
+      _status.value = _status.value.copy(
+        backupErrorMessage = err.message ?: "Backup export failed.",
+        recentBackups = store.listRecentBackupHistory().map { it.toSummary() },
+      )
+    }
+  }
+
+  fun runAutomaticBackupIfConfigured(context: Context, reason: String): Boolean {
+    val passphrase = inMemoryAutoBackupPassphrase ?: return false
+    val folderStr = _status.value.backupFolderUri ?: roomStore?.getBackupTreeUri() ?: return false
+    val store = roomStore ?: return false
+    val service = backupServiceInstance ?: return false
+    return try {
+      val res = SafBackupManager.writeAutomaticBackupToTree(
+        context = context,
+        treeUri = Uri.parse(folderStr),
+        passphrase = passphrase,
+        reason = reason,
+        backupService = service,
+        roomStore = store,
+      )
+      _status.value = _status.value.copy(
+        lastBackupMessage = "Auto-backup ($reason) saved (${res.encryptedBytes.size} bytes, SHA-256 ${res.payloadSha256Hex.take(12)}).",
+        backupErrorMessage = null,
+        recentBackups = store.listRecentBackupHistory().map { it.toSummary() },
+      )
+      true
+    } catch (e: Exception) {
+      _status.value = _status.value.copy(
+        backupErrorMessage = "Auto-backup ($reason) failed: ${e.message ?: e.javaClass.simpleName}",
+        recentBackups = store.listRecentBackupHistory().map { it.toSummary() },
+      )
+      false
+    }
+  }
+
+  fun restoreBackupFromUri(context: Context, uri: Uri, passphrase: String): Result<BackupRestoreResult> {
+    initialize(context)
+    if (activeAdminToken == null) {
+      return Result.failure(IllegalStateException("Unlock teacher controls before restoring a backup."))
+    }
+    if (_status.value.state == HostRuntimeState.RUNNING) {
+      val msg = "Stop the server before restoring a backup."
+      _status.value = _status.value.copy(backupErrorMessage = msg)
+      return Result.failure(IllegalStateException(msg))
+    }
+    val store = requireRoomStore()
+    val service = requireBackupService()
+    return runCatching {
+      SafBackupManager.restoreEncryptedBackupFromUri(
+        context = context,
+        sourceUri = uri,
+        passphrase = passphrase,
+        backupService = service,
+        roomStore = store,
+      )
+    }.onSuccess { res ->
+      val report = store.runIntegrityAndRecoveryCheck()
+      val effectiveCode = store.getExamDefinition()?.joinCode ?: _status.value.pairingJoinCode
+      _status.value = rebuildDerivedPairing(
+        _status.value.copy(
+          pairingJoinCode = effectiveCode,
+          recoveryReport = report,
+          lastBackupMessage = "Restored ${res.answerEventCount} answers & ${res.submissionCount} submissions; audit chain valid (${res.auditEntryCount} entries).",
+          backupErrorMessage = null,
+          recentBackups = store.listRecentBackupHistory().map { it.toSummary() },
+        ),
+      )
+    }.onFailure { err ->
+      _status.value = _status.value.copy(
+        backupErrorMessage = err.message ?: "Backup restore failed.",
+        recentBackups = store.listRecentBackupHistory().map { it.toSummary() },
+      )
+    }
+  }
+
   fun setupAdminPassword(context: Context, password: String): Boolean {
     initialize(context)
+    val eng = engineInstance ?: return false
     return try {
-      val login = engine.setupAdminPassword(password)
+      val login = eng.setupAdminPassword(password)
       activeAdminToken = login.adminToken
       _status.value = _status.value.copy(
         isAdminPasswordConfigured = true,
@@ -255,8 +525,9 @@ object HostController {
 
   fun unlockTeacher(context: Context, password: String): Boolean {
     initialize(context)
+    val eng = engineInstance ?: return false
     return try {
-      val login = engine.loginAdmin(password, clientKey = "local-host-ui")
+      val login = eng.loginAdmin(password, clientKey = "local-host-ui")
       activeAdminToken = login.adminToken
       _status.value = _status.value.copy(
         isAdminPasswordConfigured = true,
@@ -273,11 +544,13 @@ object HostController {
   fun lockTeacher() {
     val token = activeAdminToken
     if (token != null) {
-      runCatching { engine.logoutAdmin(token) }
+      runCatching { engineInstance?.logoutAdmin(token) }
     }
     activeAdminToken = null
+    inMemoryAutoBackupPassphrase = null
     _status.value = _status.value.copy(
       isTeacherUnlocked = false,
+      hasAutoBackupPassphrase = false,
       adminAuthError = null,
     )
   }
@@ -308,7 +581,7 @@ object HostController {
     return ((ms + 999L) / 1000L).coerceAtLeast(1L)
   }
 
-  private fun reportSecurityKeyFailure(message: String) {
+  private fun reportCriticalFailure(message: String) {
     val current = _status.value
     _status.value = current.copy(
       state = HostRuntimeState.ERROR,
@@ -363,20 +636,15 @@ object HostController {
   }
 
   fun startServerFromUi(context: Context) {
-    initialize(context)
-    if (!engine.isAdminPasswordConfigured() || activeAdminToken == null) {
-      _status.value = _status.value.copy(
+    val current = _status.value
+    if (!current.isAdminPasswordConfigured || activeAdminToken == null) {
+      _status.value = current.copy(
         adminAuthError = "Unlock with teacher password before starting the server.",
       )
       return
     }
-    try {
-      ensureSecurityMaterialReady(context)
-    } catch (e: ReceiptKeyException) {
-      reportSecurityKeyFailure("Signing key error (fail-closed): ${e.message}")
-      return
-    } catch (e: TlsException) {
-      reportSecurityKeyFailure("TLS certificate error (fail-closed): ${e.message}")
+    if (current.recoveryReport != null && !current.recoveryReport.isHealthy) {
+      reportCriticalFailure("Cannot start server while database integrity check is failing.")
       return
     }
     startServiceAction(context, ExamServerService.ACTION_START)
@@ -387,7 +655,7 @@ object HostController {
   }
 
   fun rebindServerFromUi(context: Context) {
-    if (!engine.isAdminPasswordConfigured() || activeAdminToken == null) {
+    if (!_status.value.isAdminPasswordConfigured || activeAdminToken == null) {
       _status.value = _status.value.copy(
         adminAuthError = "Unlock with teacher password before rebinding the server.",
       )
@@ -408,6 +676,17 @@ object HostController {
       context.startService(intent)
     }
   }
+
+  private fun BackupHistoryEntity.toSummary() = BackupHistorySummary(
+    id = id,
+    createdAtMs = createdAtMs,
+    kind = kind,
+    destinationLabel = destinationLabel,
+    payloadSha256Hex = payloadSha256Hex,
+    sizeBytes = sizeBytes,
+    success = success,
+    detail = detail,
+  )
 }
 
 class ExamServerService : Service() {
@@ -415,10 +694,13 @@ class ExamServerService : Service() {
   @Volatile private var httpServer: ExamHttpServer? = null
   @Volatile private var isStartingOrRunning = false
   private var networkCallbackHandle: AutoCloseable? = null
+  private var autoBackupJob: Job? = null
 
   override fun onCreate() {
     super.onCreate()
-    HostController.initialize(this)
+    serviceScope.launch(Dispatchers.IO) {
+      HostController.initialize(this@ExamServerService)
+    }
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -469,6 +751,12 @@ class ExamServerService : Service() {
     serviceScope.launch {
       try {
         val (server, fp, pk) = withContext(Dispatchers.IO) {
+          val report = HostController.runIntegrityCheckNow(this@ExamServerService)
+          if (!report.isHealthy) {
+            throw IllegalStateException(
+              "Database integrity check failed: ${report.issues.joinToString("; ")}",
+            )
+          }
           val (fpHex, pkB64) = HostController.ensureSecurityMaterialReady(this@ExamServerService)
           val bindHost = lanIp ?: if (BuildConfig.DEBUG) {
             "0.0.0.0"
@@ -481,6 +769,7 @@ class ExamServerService : Service() {
             TAG,
             "Selected ExamHttpServer (HTTPS TLS 1.2+) bind host: $bindHost:$port (lanIpDetected=${lanIp != null}, debugWildcardFallback=${lanIp == null})",
           )
+          HostController.markServerRunningUncleanFlag()
           val s = ExamHttpServer(
             examEngine = HostController.engine,
             isDebugBuild = BuildConfig.DEBUG,
@@ -492,10 +781,14 @@ class ExamServerService : Service() {
           Triple(s, fpHex, pkB64)
         }
         if (!isStartingOrRunning) {
-          withContext(Dispatchers.IO) { server.stopGracefully() }
+          withContext(Dispatchers.IO) {
+            server.stopGracefully()
+            HostController.checkpointAndMarkCleanShutdown()
+          }
           return@launch
         }
         httpServer = server
+        startAutoBackupLoop()
 
         val latest = HostController.status.value
         HostController.updateStatus(
@@ -516,6 +809,7 @@ class ExamServerService : Service() {
       } catch (e: Exception) {
         isStartingOrRunning = false
         unregisterNetworkObserver()
+        stopAutoBackupLoop()
         Log.e(TAG, "Failed to start TLS server: ${e.message}")
         val latest = HostController.status.value
         HostController.updateStatus(
@@ -537,6 +831,7 @@ class ExamServerService : Service() {
     val existing = httpServer
     httpServer = null
     isStartingOrRunning = false
+    stopAutoBackupLoop()
     serviceScope.launch {
       withContext(Dispatchers.IO) {
         existing?.stopGracefully()
@@ -548,6 +843,7 @@ class ExamServerService : Service() {
   private fun stopServerAndService() {
     isStartingOrRunning = false
     unregisterNetworkObserver()
+    stopAutoBackupLoop()
     val serverToStop = httpServer
     httpServer = null
 
@@ -557,7 +853,12 @@ class ExamServerService : Service() {
 
     serviceScope.launch {
       withContext(Dispatchers.IO) {
+        // 1. Stop accepting connections and finish in-flight commits
         serverToStop?.stopGracefully()
+        // 2. Final automatic encrypted backup if teacher configured folder + session passphrase
+        HostController.runAutomaticBackupIfConfigured(this@ExamServerService, reason = "AUTO_FINAL")
+        // 3. Checkpoint SQLite WAL and mark clean shutdown
+        HostController.checkpointAndMarkCleanShutdown()
       }
       val latest = HostController.status.value
       val currentIp = LocalNetworkMonitor.resolveLocalLanIpv4Address(this@ExamServerService)
@@ -572,10 +873,30 @@ class ExamServerService : Service() {
           isDebugBuild = BuildConfig.DEBUG,
         ),
       )
-      Log.i(TAG, "ExamMaker server stopped gracefully.")
+      Log.i(TAG, "ExamMaker server stopped gracefully and WAL checkpointed.")
       stopForeground(STOP_FOREGROUND_REMOVE)
       stopSelf()
     }
+  }
+
+  private fun startAutoBackupLoop() {
+    stopAutoBackupLoop()
+    autoBackupJob = serviceScope.launch(Dispatchers.IO) {
+      while (isActive && isStartingOrRunning) {
+        delay(HostController.AUTO_BACKUP_INTERVAL_MS)
+        if (isStartingOrRunning) {
+          HostController.runAutomaticBackupIfConfigured(
+            context = this@ExamServerService,
+            reason = "AUTO_PERIODIC",
+          )
+        }
+      }
+    }
+  }
+
+  private fun stopAutoBackupLoop() {
+    autoBackupJob?.cancel()
+    autoBackupJob = null
   }
 
   private fun registerNetworkObserver() {
@@ -605,10 +926,14 @@ class ExamServerService : Service() {
   override fun onDestroy() {
     isStartingOrRunning = false
     unregisterNetworkObserver()
+    stopAutoBackupLoop()
     val serverToStop = httpServer
     httpServer = null
     if (serverToStop != null) {
-      Thread { serverToStop.stopGracefully() }.start()
+      Thread {
+        serverToStop.stopGracefully()
+        runCatching { HostController.checkpointAndMarkCleanShutdown() }
+      }.start()
     }
     serviceScope.cancel()
     val current = HostController.status.value

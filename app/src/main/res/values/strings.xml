@@ -40,8 +40,8 @@
     <string name="label_transport">Transport</string>
     <string name="label_hello_probe">Local HTTPS /v1/hello Endpoint</string>
     <string name="label_milestones_title">Host Milestones</string>
-    <string name="milestone_s3">S3 — TLS 1.2+, QR fingerprint &amp; WSS /v1/live (Active)</string>
-    <string name="milestone_s4">S4 — SQLite WAL persistence, backups &amp; recovery</string>
+    <string name="milestone_s3">S3 — TLS 1.2+, QR fingerprint &amp; WSS /v1/live (Done)</string>
+    <string name="milestone_s4">S4 — SQLite WAL persistence, backups &amp; recovery (Active)</string>
     <string name="milestone_s5">S5 — Wake/Wi-Fi locks, thermal &amp; battery readiness</string>
     <string name="milestone_s6">S6 — Teacher roster, dashboard, grading &amp; export</string>
     <string name="notification_channel_name">Exam Server Status</string>
@@ -49,4 +49,23 @@
     <string name="notification_stop_action">Stop</string>
     <string name="notification_title_running">ExamMaker Server Running</string>
     <string name="address_unavailable">No local Wi-Fi IP detected (loopback only)</string>
+    <string name="recovery_healthy_title">Database &amp; Audit Chain Verified</string>
+    <string name="recovery_healthy_summary">Clean start • Exam: %1$s • %2$d answer events, %3$d submissions, %4$d audit entries verified.</string>
+    <string name="recovery_unclean_title">Recovered After Unclean Stop</string>
+    <string name="recovery_unclean_summary">Previous process stopped unexpectedly. SQLite WAL &amp; audit chain verified • Exam: %1$s • %2$d answers, %3$d submissions, %4$d audit entries recovered.</string>
+    <string name="recovery_corrupt_title">Storage Integrity Check Failed</string>
+    <string name="persistence_backup_title">Persistence &amp; Encrypted Backups</string>
+    <string name="action_run_integrity_check">Run Integrity &amp; Audit Check</string>
+    <string name="backup_passphrase_warning_text">Backups are encrypted with AES-256-GCM using your passphrase and carry SHA-256 integrity hashes. Lost passphrases cannot be recovered. Backups never contain PINs, session tokens, or private keys.</string>
+    <string name="label_backup_passphrase">Backup passphrase (min 8 chars)</string>
+    <string name="backup_passphrase_too_short">Backup passphrase must be at least %1$d characters.</string>
+    <string name="backup_folder_configured">Auto-backup folder: Selected</string>
+    <string name="backup_folder_not_set">Auto-backup folder: Not set</string>
+    <string name="auto_backup_armed">Session passphrase armed</string>
+    <string name="auto_backup_not_armed">Session passphrase not armed</string>
+    <string name="action_choose_backup_folder">Backup Folder</string>
+    <string name="action_arm_auto_backup">Arm Auto-Backup</string>
+    <string name="action_export_now">Export Now</string>
+    <string name="action_restore_backup">Restore</string>
+    <string name="label_recent_backups">Recent Backup Activity</string>
 </resources>
