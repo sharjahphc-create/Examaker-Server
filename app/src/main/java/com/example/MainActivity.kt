@@ -19,7 +19,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.host.backup.SafBackupManager
-import com.example.host.ui.HostStatusScreen
+import com.example.host.power.HostReadinessProbe
+import com.example.host.ui.HostAppShell
 import com.example.host.ui.HostViewModel
 import com.example.ui.theme.ExamMakerHostTheme
 
@@ -78,7 +79,7 @@ class MainActivity : ComponentActivity() {
           }
         }
 
-        HostStatusScreen(
+        HostAppShell(
           state = uiState,
           needsNotificationPermission = !hasNotificationPermission,
           onRequestNotificationPermission = {
@@ -106,6 +107,12 @@ class MainActivity : ComponentActivity() {
           onRestoreBackup = { passphrase ->
             pendingBackupPassphrase = passphrase
             restoreBackupLauncher.launch(arrayOf("*/*"))
+          },
+          onRefreshReadiness = hostViewModel::refreshReadiness,
+          onOpenBatterySettings = {
+            runCatching {
+              context.startActivity(HostReadinessProbe.createBatteryOptimizationSettingsIntent(context))
+            }
           },
         )
       }

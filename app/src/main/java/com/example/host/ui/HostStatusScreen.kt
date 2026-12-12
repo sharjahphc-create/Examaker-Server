@@ -104,6 +104,8 @@ fun HostStatusScreen(
   onArmAutoBackupPassphrase: (String) -> Unit = {},
   onExportBackupNow: (String) -> Unit = {},
   onRestoreBackup: (String) -> Unit = {},
+  onOpenReadiness: () -> Unit = {},
+  contentWindowInsets: WindowInsets = WindowInsets.safeDrawing,
   modifier: Modifier = Modifier,
 ) {
   val isDark = isSystemInDarkTheme()
@@ -113,7 +115,7 @@ fun HostStatusScreen(
 
   Scaffold(
     modifier = modifier.fillMaxSize(),
-    contentWindowInsets = WindowInsets.safeDrawing,
+    contentWindowInsets = contentWindowInsets,
     topBar = {
       TopAppBar(
         title = {
@@ -195,6 +197,18 @@ fun HostStatusScreen(
           onLockTeacher = onLockTeacher,
           onClearAdminError = onClearAdminError,
         )
+
+        // Power, thermal, storage readiness summary & active-exam lock indicator (Milestone S5)
+        state.readinessReport?.let { readiness ->
+          HostReadinessSummaryBanner(
+            report = readiness,
+            isRunning = isRunning,
+            wakeLockHeld = state.wakeLockHeld,
+            wifiLockHeld = state.wifiLockHeld,
+            isDark = isDark,
+            onOpenReadiness = onOpenReadiness,
+          )
+        }
 
         // Primary Server Control Panel
         ServerControlPanel(
@@ -825,9 +839,11 @@ private fun ServerControlPanel(
         }
       }
 
+      val blockedFromStarting = !isRunning && state.readinessReport?.canStartServer == false
+
       Button(
         onClick = { if (isRunning) onStopServer() else onStartServer() },
-        enabled = !isTransitioning && state.isTeacherUnlocked,
+        enabled = !isTransitioning && state.isTeacherUnlocked && !blockedFromStarting,
         colors = ButtonDefaults.buttonColors(
           containerColor = if (isRunning) {
             MaterialTheme.colorScheme.error
@@ -851,6 +867,15 @@ private fun ServerControlPanel(
             if (isRunning) R.string.action_stop_server else R.string.action_start_server,
           ),
           style = MaterialTheme.typography.titleMedium,
+        )
+      }
+
+      if (blockedFromStarting) {
+        Text(
+          text = stringResource(R.string.readiness_start_blocked_hint),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.error,
+          modifier = Modifier.testTag("readiness_start_blocked_hint"),
         )
       }
     }

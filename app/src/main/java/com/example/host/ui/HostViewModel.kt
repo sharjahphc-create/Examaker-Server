@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.host.network.LocalNetworkMonitor
 import com.example.host.persistence.ExamHostDatabase
+import com.example.host.power.HostReadinessProbe
 import com.example.host.server.ExamHttpServer
 import com.example.host.service.BackupHistorySummary
 import com.example.host.service.HostController
@@ -13,6 +14,8 @@ import com.example.host.service.HostRuntimeState
 import com.example.host.service.ServerStatusSnapshot
 import com.exammaker.engine.backup.RecoveryReport
 import com.exammaker.engine.crypto.Sha256
+import com.exammaker.engine.model.ExamStatus
+import com.exammaker.engine.readiness.HostReadinessReport
 import java.net.URL
 import java.security.SecureRandom
 import java.security.cert.CertificateException
@@ -62,6 +65,11 @@ data class HostUiState(
   val backupErrorMessage: String? = null,
   val recentBackups: List<BackupHistorySummary> = emptyList(),
   val isBackupBusy: Boolean = false,
+  // Milestone S5 — Power, Thermal, Storage Readiness & Active-Exam Locks
+  val examStatus: ExamStatus = ExamStatus.NOT_STARTED,
+  val readinessReport: HostReadinessReport? = null,
+  val wakeLockHeld: Boolean = false,
+  val wifiLockHeld: Boolean = false,
 )
 
 class HostViewModel(application: Application) : AndroidViewModel(application) {
@@ -71,6 +79,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   private val isProbingHello = MutableStateFlow(false)
   private val isAuthenticatingAdmin = MutableStateFlow(false)
   private val isBackupBusy = MutableStateFlow(false)
+  private var environmentObserverHandle: AutoCloseable? = null
 
   val uiState: StateFlow<HostUiState> = combine(
     HostController.status,
@@ -100,14 +109,36 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch(Dispatchers.IO) {
       HostController.initialize(getApplication())
     }
+    environmentObserverHandle = HostReadinessProbe.observeLiveEnvironmentChanges(application) {
+      HostController.refreshReadiness(getApplication())
+    }
     viewModelScope.launch {
+      var tickCount = 0
       while (isActive) {
         nowTickMs.value = System.currentTimeMillis()
         val ip = LocalNetworkMonitor.resolveLocalLanIpv4Address(getApplication())
         detectedLanIp.value = ip
         HostController.onNetworkLanAddressChanged(ip)
+        if (tickCount % 5 == 0) {
+          withContext(Dispatchers.IO) {
+            HostController.refreshReadiness(getApplication())
+          }
+        }
+        tickCount++
         delay(2_000L)
       }
+    }
+  }
+
+  override fun onCleared() {
+    runCatching { environmentObserverHandle?.close() }
+    environmentObserverHandle = null
+    super.onCleared()
+  }
+
+  fun refreshReadiness() {
+    viewModelScope.launch(Dispatchers.IO) {
+      HostController.refreshReadiness(getApplication())
     }
   }
 
@@ -304,6 +335,10 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       backupErrorMessage = snapshot.backupErrorMessage,
       recentBackups = snapshot.recentBackups,
       isBackupBusy = backupBusy,
+      examStatus = snapshot.examStatus,
+      readinessReport = snapshot.readinessReport,
+      wakeLockHeld = snapshot.wakeLockHeld,
+      wifiLockHeld = snapshot.wifiLockHeld,
     )
   }
 

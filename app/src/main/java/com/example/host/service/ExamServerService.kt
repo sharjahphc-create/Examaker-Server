@@ -25,6 +25,9 @@ import com.example.host.persistence.ActiveExamMigrationBlockedException
 import com.example.host.persistence.BackupHistoryEntity
 import com.example.host.persistence.ExamHostDatabase
 import com.example.host.persistence.RoomExamStore
+import com.example.host.power.HostPowerLockManager
+import com.example.host.power.HostReadinessProbe
+import com.example.host.power.PowerLockState
 import com.example.host.server.ExamHttpServer
 import com.example.host.server.LiveWebSocketHub
 import com.example.host.server.TransportMode
@@ -43,8 +46,11 @@ import com.exammaker.engine.crypto.ReceiptKeyException
 import com.exammaker.engine.crypto.ReceiptKeyProvider
 import com.exammaker.engine.crypto.TlsException
 import com.exammaker.engine.crypto.VerificationCode
+import com.exammaker.engine.LiveDispatchEvent
 import com.exammaker.engine.model.ExamStatus
 import com.exammaker.engine.policy.TlsCertificateProvider
+import com.exammaker.engine.readiness.HostReadinessReport
+import com.exammaker.engine.readiness.ReadinessSeverity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,6 +60,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -103,6 +111,11 @@ data class ServerStatusSnapshot(
   val lastBackupMessage: String? = null,
   val backupErrorMessage: String? = null,
   val recentBackups: List<BackupHistorySummary> = emptyList(),
+  // Milestone S5 — Power, Thermal, Storage Readiness & Active-Exam Locks
+  val examStatus: ExamStatus = ExamStatus.NOT_STARTED,
+  val readinessReport: HostReadinessReport? = null,
+  val wakeLockHeld: Boolean = false,
+  val wifiLockHeld: Boolean = false,
 )
 
 /**
@@ -230,7 +243,12 @@ object HostController {
           adminCredentialRepository = store,
           pinHasher = pinHasher,
           receiptKeyProvider = receiptKeyProviderProxy,
-          onLiveEvent = { event -> liveHub.dispatch(event) },
+          onLiveEvent = { event ->
+            if (event is LiveDispatchEvent.ExamStatusBroadcast) {
+              _status.value = _status.value.copy(examStatus = event.status)
+            }
+            liveHub.dispatch(event)
+          },
         )
         backupServiceInstance = ExamBackupService(
           txRunner = store,
@@ -277,6 +295,8 @@ object HostController {
     }
 
     val report = store.runIntegrityAndRecoveryCheck()
+    val readiness = HostReadinessProbe.captureAndEvaluate(appCtx)
+    val currentExamStatus = store.getRuntimeState().status
     val configured = eng.isAdminPasswordConfigured()
     val detectedIp = LocalNetworkMonitor.resolveLocalLanIpv4Address(appCtx)
     val effectiveCode = store.getExamDefinition()?.joinCode ?: _status.value.pairingJoinCode
@@ -310,8 +330,27 @@ object HostController {
         backupFolderUri = savedFolderUri,
         hasAutoBackupPassphrase = !inMemoryAutoBackupPassphrase.isNullOrEmpty(),
         recentBackups = history,
+        examStatus = currentExamStatus,
+        readinessReport = readiness,
       ),
     )
+  }
+
+  fun refreshReadiness(context: Context): HostReadinessReport {
+    val report = HostReadinessProbe.captureAndEvaluate(context.applicationContext)
+    val current = _status.value
+    _status.value = current.copy(readinessReport = report)
+    return report
+  }
+
+  internal fun updatePowerLockState(lockState: PowerLockState) {
+    val current = _status.value
+    if (current.wakeLockHeld != lockState.wakeLockHeld || current.wifiLockHeld != lockState.wifiLockHeld) {
+      _status.value = current.copy(
+        wakeLockHeld = lockState.wakeLockHeld,
+        wifiLockHeld = lockState.wifiLockHeld,
+      )
+    }
   }
 
   /**
@@ -487,11 +526,13 @@ object HostController {
       )
     }.onSuccess { res ->
       val report = store.runIntegrityAndRecoveryCheck()
+      val restoredStatus = store.getRuntimeState().status
       val effectiveCode = store.getExamDefinition()?.joinCode ?: _status.value.pairingJoinCode
       _status.value = rebuildDerivedPairing(
         _status.value.copy(
           pairingJoinCode = effectiveCode,
           recoveryReport = report,
+          examStatus = restoredStatus,
           lastBackupMessage = "Restored ${res.answerEventCount} answers & ${res.submissionCount} submissions; audit chain valid (${res.auditEntryCount} entries).",
           backupErrorMessage = null,
           recentBackups = store.listRecentBackupHistory().map { it.toSummary() },
@@ -647,6 +688,13 @@ object HostController {
       reportCriticalFailure("Cannot start server while database integrity check is failing.")
       return
     }
+    val readiness = refreshReadiness(context)
+    if (!readiness.canStartServer) {
+      reportCriticalFailure(
+        "Server start blocked by readiness check: ${readiness.blockingReasons.joinToString("; ")}",
+      )
+      return
+    }
     startServiceAction(context, ExamServerService.ACTION_START)
   }
 
@@ -691,13 +739,17 @@ object HostController {
 
 class ExamServerService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  private lateinit var powerLockManager: HostPowerLockManager
   @Volatile private var httpServer: ExamHttpServer? = null
   @Volatile private var isStartingOrRunning = false
   private var networkCallbackHandle: AutoCloseable? = null
+  private var environmentMonitorHandle: AutoCloseable? = null
+  private var powerLockObserverJob: Job? = null
   private var autoBackupJob: Job? = null
 
   override fun onCreate() {
     super.onCreate()
+    powerLockManager = HostPowerLockManager(this)
     serviceScope.launch(Dispatchers.IO) {
       HostController.initialize(this@ExamServerService)
     }
@@ -747,6 +799,7 @@ class ExamServerService : Service() {
     }
 
     registerNetworkObserver()
+    registerEnvironmentObserver()
 
     serviceScope.launch {
       try {
@@ -755,6 +808,12 @@ class ExamServerService : Service() {
           if (!report.isHealthy) {
             throw IllegalStateException(
               "Database integrity check failed: ${report.issues.joinToString("; ")}",
+            )
+          }
+          val readiness = HostController.refreshReadiness(this@ExamServerService)
+          if (!readiness.canStartServer) {
+            throw IllegalStateException(
+              "Server start blocked by readiness check: ${readiness.blockingReasons.joinToString("; ")}",
             )
           }
           val (fpHex, pkB64) = HostController.ensureSecurityMaterialReady(this@ExamServerService)
@@ -785,6 +844,7 @@ class ExamServerService : Service() {
             server.stopGracefully()
             HostController.checkpointAndMarkCleanShutdown()
           }
+          releasePowerLocksNow()
           return@launch
         }
         httpServer = server
@@ -805,10 +865,16 @@ class ExamServerService : Service() {
             errorMessage = null,
           ),
         )
+        startPowerLockObserver()
+        syncPowerLocksNow(serverRunning = true, examStatus = HostController.status.value.examStatus)
+        refreshNotification()
         Log.i(TAG, "ExamMaker TLS server started on port=${server.boundPort}")
       } catch (e: Exception) {
         isStartingOrRunning = false
         unregisterNetworkObserver()
+        unregisterEnvironmentObserver()
+        stopPowerLockObserver()
+        releasePowerLocksNow()
         stopAutoBackupLoop()
         Log.e(TAG, "Failed to start TLS server: ${e.message}")
         val latest = HostController.status.value
@@ -831,6 +897,8 @@ class ExamServerService : Service() {
     val existing = httpServer
     httpServer = null
     isStartingOrRunning = false
+    stopPowerLockObserver()
+    releasePowerLocksNow()
     stopAutoBackupLoop()
     serviceScope.launch {
       withContext(Dispatchers.IO) {
@@ -843,6 +911,9 @@ class ExamServerService : Service() {
   private fun stopServerAndService() {
     isStartingOrRunning = false
     unregisterNetworkObserver()
+    unregisterEnvironmentObserver()
+    stopPowerLockObserver()
+    releasePowerLocksNow()
     stopAutoBackupLoop()
     val serverToStop = httpServer
     httpServer = null
@@ -903,9 +974,9 @@ class ExamServerService : Service() {
     unregisterNetworkObserver()
     networkCallbackHandle = LocalNetworkMonitor.registerNetworkChangeCallback(this) { newIp ->
       HostController.onNetworkLanAddressChanged(newIp)
+      HostController.refreshReadiness(this)
       if (isStartingOrRunning) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager?.notify(NOTIFICATION_ID, buildStatusNotification(newIp, HostController.status.value.port))
+        refreshNotification()
       }
     }
   }
@@ -918,6 +989,65 @@ class ExamServerService : Service() {
     networkCallbackHandle = null
   }
 
+  private fun registerEnvironmentObserver() {
+    unregisterEnvironmentObserver()
+    environmentMonitorHandle = HostReadinessProbe.observeLiveEnvironmentChanges(this) {
+      HostController.refreshReadiness(this)
+      if (isStartingOrRunning) {
+        refreshNotification()
+      }
+    }
+  }
+
+  private fun unregisterEnvironmentObserver() {
+    try {
+      environmentMonitorHandle?.close()
+    } catch (_: Exception) {
+    }
+    environmentMonitorHandle = null
+  }
+
+  private fun startPowerLockObserver() {
+    stopPowerLockObserver()
+    powerLockObserverJob = serviceScope.launch {
+      HostController.status
+        .map { (it.state == HostRuntimeState.RUNNING) to it.examStatus }
+        .distinctUntilChanged()
+        .collect { (running, examStatus) ->
+          syncPowerLocksNow(serverRunning = running, examStatus = examStatus)
+          if (running) {
+            refreshNotification()
+          }
+        }
+    }
+  }
+
+  private fun stopPowerLockObserver() {
+    powerLockObserverJob?.cancel()
+    powerLockObserverJob = null
+  }
+
+  private fun syncPowerLocksNow(serverRunning: Boolean, examStatus: ExamStatus) {
+    if (!::powerLockManager.isInitialized) return
+    val state = powerLockManager.syncForState(serverRunning = serverRunning, examStatus = examStatus)
+    HostController.updatePowerLockState(state)
+  }
+
+  private fun releasePowerLocksNow() {
+    if (!::powerLockManager.isInitialized) return
+    val state = powerLockManager.releaseAll()
+    HostController.updatePowerLockState(state)
+  }
+
+  private fun refreshNotification() {
+    val snapshot = HostController.status.value
+    val manager = getSystemService(NotificationManager::class.java)
+    manager?.notify(
+      NOTIFICATION_ID,
+      buildStatusNotification(snapshot.currentLanAddress ?: snapshot.address, snapshot.port),
+    )
+  }
+
   override fun onTimeout(startId: Int, fgsType: Int) {
     Log.w(TAG, "Foreground service timeout callback received; stopping gracefully.")
     stopServerAndService()
@@ -926,6 +1056,9 @@ class ExamServerService : Service() {
   override fun onDestroy() {
     isStartingOrRunning = false
     unregisterNetworkObserver()
+    unregisterEnvironmentObserver()
+    stopPowerLockObserver()
+    releasePowerLocksNow()
     stopAutoBackupLoop()
     val serverToStop = httpServer
     httpServer = null
@@ -984,10 +1117,24 @@ class ExamServerService : Service() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    val addressLine = if (lanIp != null) {
+    val snapshot = HostController.status.value
+    val baseAddressLine = if (lanIp != null) {
       "https://$lanIp:$port (TLS 1.2+)"
     } else {
       "Port $port (HTTPS TLS)"
+    }
+    val suffixParts = buildList {
+      if (snapshot.wakeLockHeld || snapshot.wifiLockHeld) {
+        add("Exam locks active")
+      }
+      if (snapshot.readinessReport?.overallSeverity == ReadinessSeverity.BLOCK) {
+        add("Check device heat/power/storage")
+      }
+    }
+    val addressLine = if (suffixParts.isEmpty()) {
+      baseAddressLine
+    } else {
+      "$baseAddressLine • ${suffixParts.joinToString(" • ")}"
     }
 
     return NotificationCompat.Builder(this, CHANNEL_ID)

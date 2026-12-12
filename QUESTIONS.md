@@ -76,6 +76,16 @@ This file records repository gaps, decided choices, and open items across Milest
     - **Zero-secret backup scrubbing:** Encrypted backups (`exammaker-backup-v1`: PBKDF2-HMAC-SHA256 `100,000` iterations + AES-256-GCM + AAD + outer/inner SHA-256 integrity hashes) strictly strip `pinHashHex`, `pinSaltHex`, `tokenHashHex`, admin credentials, and TLS/Ed25519 private keys. Restored roster/session rows receive non-loginable sentinel placeholders (`SCRUBBED_BACKUP_NO_SECRET`) so answers, submissions, receipts, and audit chains restore cleanly onto a fresh install without leaking credentials; teacher re-issues PINs if resuming an in-progress exam.
     - **Backup storage method:** Uses zero-permission Android Storage Access Framework (`OpenDocumentTree` for automatic periodic + final backups, `CreateDocument` for "Export Everything Now", `OpenDocument` for restore). Automatic backup passphrases are held strictly in memory for the current unlocked session and never persisted to disk.
 
+16. **Milestone S5 Decisions (Power Locks, Readiness Thresholds & Battery Optimization) — Decided (device tuning in S7)**
+    - **Active-exam power locks (`HostPowerLockManager` + `PowerLockPolicy`):** Acquires a non-reference-counted `PowerManager.PARTIAL_WAKE_LOCK` (`6h` safety ceiling) and a `WifiManager.WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY` on API 29+, `WIFI_MODE_FULL_HIGH_PERF` on API 24–28) strictly when `serverRunning && examStatus == ExamStatus.ACTIVE`. Releases both unconditionally when the exam is `NOT_STARTED`, `PAUSED`, or `ENDED`, or when the service stops/errors/times out/destroys.
+    - **Readiness thresholds (`HostReadinessThresholds` in `:engine`):**
+      - Battery: `BLOCK` if unplugged `< 15%` or plugged `< 5%`; `WARN` if unplugged `>= 15%` or plugged `< 30%`; `PASS` if plugged `>= 30%`.
+      - Storage (app-private internal `StatFs`): `BLOCK` if `< 100 MB`; `WARN` if `< 500 MB`; `PASS` if `>= 500 MB`.
+      - Thermal: `PowerManager.currentThermalStatus` on API 29+ (`SEVERE`+ -> `BLOCK`, `MODERATE` -> `WARN`, `NONE`/`LIGHT` -> `PASS`), plus battery temperature fallback (`>= 45°C` -> `BLOCK`, `>= 40°C` -> `WARN`) for API 24–28 or elevated battery heat.
+      - Battery Saver ON, Doze optimization active, and likely phone hotspot mode produce `WARN` (do not hard-block so small-group or emergency operation remains possible with clear warnings). Missing LAN IPv4 `BLOCK`s in release builds and `WARN`s in debug builds.
+    - **Battery optimization exclusion (Google Play Policy compliance):** Does **not** declare the restricted `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` permission. Reads `PowerManager.isIgnoringBatteryOptimizations` (zero permission) and opens `Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS` (fallback `ACTION_APPLICATION_DETAILS_SETTINGS`) so the teacher can exclude the app manually, paired with an OEM guidance note (Samsung/Xiaomi/OnePlus/Huawei vendor background limits must be documented per model in S7).
+    - **Device capacity register:** `DeviceCapacityRegister.certifiedEntries` remains intentionally empty until physical multi-device acceptance tests pass on real Wi-Fi hardware in Milestone S7; UI always displays *"An Android host may not support large classes."*
+
 ---
 
 ## 3. Summary of `api/openapi.yaml` (`0.2.0-draft`) Edits

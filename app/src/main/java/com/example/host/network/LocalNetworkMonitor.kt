@@ -49,6 +49,32 @@ object LocalNetworkMonitor {
   }
 
   /**
+   * Best-effort, permission-safe heuristic to flag when this phone is acting as a Wi-Fi hotspot
+   * (small-group use only per handover Sections 4.2 & 6 #10). Uses only public NetworkInterface
+   * metadata without hidden reflection APIs.
+   */
+  fun isLikelyHotspotHost(lanIp: String?): Boolean {
+    if (lanIp != null && (lanIp.startsWith("192.168.43.") || lanIp.startsWith("192.168.49."))) {
+      return true
+    }
+    return try {
+      NetworkInterface.getNetworkInterfaces()
+        ?.toList()
+        ?.any { iface ->
+          val name = iface.name.lowercase()
+          iface.isUp && !iface.isLoopback && (
+            name.startsWith("ap") ||
+              name.startsWith("swlan") ||
+              name.startsWith("softap") ||
+              name == "wlan1"
+            )
+        } == true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  /**
    * Registers a [ConnectivityManager.NetworkCallback] for Wi-Fi / Ethernet changes and invokes
    * [onLanAddressChanged] with the latest resolved LAN IPv4 address (or null).
    *
