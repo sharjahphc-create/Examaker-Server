@@ -1,104 +1,95 @@
 # ExamMaker Android Server Host — STATUS
 
-**Last updated:** Milestone S6 — Teacher Features (S7 Device Certification not started)  
+**Last updated:** Milestone S7 — Device Certification Tooling & Pre-Release Crypto Hardening (Field hardware certification pending physical devices)  
 **Branch / Git:** No `.git` directory inside this AI Studio container (see `QUESTIONS.md` #1).  
-**CI workflow:** `/.github/workflows/build.yml` — **workflow prepared, awaiting a green GitHub run** (not claimed verified until an owner-reported GitHub Actions run succeeds).  
+**CI workflow:** `/.github/workflows/build.yml` — **workflow prepared, awaiting a green GitHub run** (now validates both `/api/openapi.yaml` and `/api/teacher-openapi.yaml` and runs `:engine:test`, `:loadtest:test`, `:app:testDebugUnitTest`, and `:app:assembleDebug`).  
 **API contracts:**
 - Student contract: `/api/openapi.yaml` (`0.2.0-draft`) — single working copy preserved unchanged; all three `x-test-vectors` preserved unchanged.
-- Teacher contract: `/api/teacher-openapi.yaml` (`0.1.0-draft`) — new dedicated OpenAPI 3.1.0 contract for `/v1/teacher/*` endpoints.
+- Teacher contract: `/api/teacher-openapi.yaml` (`0.1.0-draft`) — dedicated OpenAPI 3.1.0 contract preserved unchanged.
 
 ---
 
-## Baseline (S0–S5)
+## Baseline (S0–S6)
 
-- Modules `:app` (Android Ktor Netty TLS 1.2+ host, Room SQLite WAL persistence, zero-permission SAF encrypted backups, WakeLock/Wi-Fi lock lifecycle, live readiness probe, Compose UI) and `:engine` (pure Kotlin/JVM exam engine, encrypted backup codec, readiness evaluator & capacity register, zero Android imports).
+- Modules `:app` (Android Ktor Netty TLS 1.2+ host, Room SQLite WAL `v3` persistence, zero-permission SAF encrypted backups & CSV import/export, WakeLock/Wi-Fi lock lifecycle, live readiness probe, 4-tab adaptive Compose UI), `:engine` (pure Kotlin/JVM exam engine, grading/regrade/export, readiness & certification evaluators, zero Android imports), and `:loadtest` (pure Kotlin/JVM external HTTPS SPKI-pinned load-test CLI).
 - Netty native transport probing (`io.netty.transport.noNative=true`) configured before initialization so Android ART uses standard Java NIO sockets cleanly.
 - Existing `release` and `debugConfig` `signingConfigs` in `app/build.gradle.kts` remain untouched.
 
 ---
 
-## Completed in Milestone S6 (Teacher Features)
+## Completed in Milestone S7 (Device Certification Tooling & Pre-Release Crypto Hardening)
 
-### Tested Locally — Teacher API Contract, Pure-JVM Engine & Grading (`:engine`, `/api`)
-- **`/api/teacher-openapi.yaml` (`0.1.0-draft`):** Documents all `/v1/teacher/*` endpoints (exam configuration/Practice Mode, roster CSV import, live dashboard, pause/resume/end, per-student time extension, unlock, clear `"Not me"`, approve device replacement, PIN reset, results & question analysis, question regrade with audit reason, CSV export, and make-up exam creation).
-- **Roster CSV, Sections & Practice Mode (`RosterCsvParser.kt`, `ExamEngine.kt`, `DomainModels.kt`, `TeacherSampleExamFactory.kt`):**
-  - Parses UTF-8/BOM CSV with quoted fields, optional `section` column, and optional PIN column (auto-generating 6-digit `SecureRandom` PINs when blank, persisted only as PBKDF2-HMAC-SHA256 hashes + salts).
-  - Supports `sectionLabel`, `practiceMode`, `parentExamId`, and section filtering across dashboard, results, and CSV export.
-- **Live Dashboard & Student Recovery (`TeacherDashboardBuilder.kt`, `ExamEngine.kt`):**
-  - Builds plain-language one-line classroom status (e.g., `"1 of 3 submitted. 1 disconnected; their answers are safe on their devices."`, prefixed `"[Practice] "` in Practice Mode).
-  - Builds prioritized `Needs Review` queue (`NOT_ME_ALERT`, `LOCKED_OUT`, `REPLACEMENT_NEEDED`, `DISCONNECTED`) and supports admin-only pause/resume/end, per-student extensions, unlock, clear Not Me, approve replacement, and PIN reset (immediately revoking active sessions and logging an audit entry).
-- **Grading, Regrade, CSV Export & Make-Up Exam (`ExamGradingEngine.kt`, `ResultsCsvExporter.kt`, `ExamEngine.kt`):**
-  - Grades MCQ, Multiple-Select, True/False, and auto-gradable Short Answer questions; tracks manual-review count for open Short Answer items; computes per-question correctness rates and option distributions; computes summary statistics (average, median, high, low).
-  - Supports auditable regrades (`UPDATE_ANSWER_KEY`, `VOID_QUESTION`, `UNVOID_QUESTION`, `UPDATE_POINTS`) with required non-empty reason, incrementing `regradeVersion` and appending immutable `RegradeRecord` + hash-chained `AuditEntry` records.
-  - Exports formula-injection-safe results CSV (`=`, `+`, `-`, `@`, tab, CR neutralized with leading `'`) with zero secrets/tokens/PINs.
-  - Creates make-up exams cloning exam configuration/questions, linking `parentExamId`, and targeting selected or absent/unsubmitted students while preserving the append-only audit chain and admin sessions.
+### Tested Locally — Pre-Release Ed25519 Upgrade & Pure-JVM Certification Engine (`:engine`)
+- **BouncyCastle Lightweight Ed25519 (`CryptoPrimitives.kt`, `libs.versions.toml`, `engine/build.gradle.kts`):**
+  - Replaced unmaintained `net.i2p.crypto:eddsa:0.3.0` with actively maintained `org.bouncycastle:bcprov-jdk18on:1.78.1` (`Ed25519Signer` lightweight API, zero global JCA provider registration so no Android provider conflicts, works on JVM 11+ and Android API 24+).
+  - Verified all three `api/openapi.yaml` `x-test-vectors` (including the exact Ed25519 receipt signature) and tamper rejection tests pass bit-for-bit.
+- **Certification Engine & Capacity Register Guard (`CertificationModels.kt`, `CertificationEvaluator.kt`, `CertificationReportExporter.kt`):**
+  - Models all Handover Section 6 metrics (device model, Android version, battery/charging/thermal, topology, client count tiers `10/30/60/100/200`, duration, heap, DB write & request & TLS handshake `p50/p95/p99/max` latencies, login burst duration, disconnects, failed requests, answer acknowledgements, verified Ed25519 receipts, audit chain status, and secret-leak scan status) plus all 11 field acceptance scenarios.
+  - Enforces Handover Section 7 structurally: `CertificationEvaluator.buildCertifiedEntryOrNull(...)` returns `null` for any localhost/simulated run or failed run, and always labels physical phone-hotspot runs as *"Small-group hotspot only."*
+  - `SecretLeakScanner` scans reports, logs, and exported artifacts for literal secrets and sensitive token/key patterns (Scenario 11).
+  - `OemGuidanceCatalog` provides vendor-specific background-limit instructions (Samsung One UI, Xiaomi MIUI/HyperOS, OnePlus/OPPO/Realme, Huawei/Honor, Google Pixel, generic Android).
+  - `CertificationReportExporter` generates clean Section 6 + Section 8 Markdown and JSON evidence reports with zero secrets.
 
-### Tested Locally — Room Schema v2 -> v3 Migration, Ktor Teacher Routes & Compose UI (`:app`)
-- **Room SQLite `v2 -> v3` (`ExamHostEntities.kt`, `ExamHostDatabase.kt`, `RoomExamStore.kt`):**
-  - Added `section` column (`defaultValue = ""`) to `roster_entries` via `MIGRATION_2_3` with zero destructive fallback and active-exam migration blocking (`ActiveExamMigrationBlockedException`) preserved.
-  - Implemented `RoomExamStore.resetForMakeUpExam` clearing exam child tables before parent tables under `PRAGMA foreign_keys = ON` (`ON DELETE RESTRICT`) while keeping `audit_entries` and `admin_tokens` untouched.
-- **Ktor `/v1/teacher/*` Routes (`ExamMakerKtorApp.kt`):**
-  - Wired all teacher routes matching `/api/teacher-openapi.yaml`, enforcing admin-only `Bearer` auth (`403 FORBIDDEN` for student tokens), query-string token rejection (`401`), and upfront body size limits (`16 KB` JSON, `256 KB` CSV). Verified student `/v1/exam` never leaks answer keys or regrade data.
-- **Phone-Sized Adaptive Teacher UI (`TeacherDashboardScreen.kt`, `TeacherResultsScreen.kt`, `HostAppShell.kt`, `ExamServerService.kt`, `HostViewModel.kt`, `MainActivity.kt`, `strings.xml`):**
-  - Expanded adaptive shell to 4 tabs (`Host`, `Dashboard` with Needs Review count badge, `Results`, `Readiness`) using `NavigationBar` on compact screens and `NavigationRail` on `>= 600dp` screens, with `BackHandler` returning to `Host`.
-  - Built **Dashboard** (admin lock gate, one-line plain status banner, Practice Mode badge & config dialog, Start/Pause/Resume/End controls with End confirmation, zero-permission SAF Roster CSV import + dismissible one-time Generated PINs card cleared on lock, section filter chips, prioritized Needs Review with inline recovery actions, and Student Roster with `+5m`/`+15m`/recovery/Reset PIN controls).
-  - Built **Results** (admin lock gate, grade summary strip, section filters, zero-permission SAF Export CSV, Create Make-Up Exam dialog, student grades list, per-question analysis with option distributions and Regrade dialog with required audit reason, and Regrade Audit History).
+### Tested Locally — External Pinned HTTPS Load-Test CLI (`:loadtest`)
+- **`ExamHostLoadRunner.kt` & `LoadTestMain.kt`:**
+  - Pure-JVM external CLI runnable from a laptop over real classroom Wi-Fi (`./gradlew :loadtest:run --args="..."`) targeting tiers `10`, `30`, `60`, `100`, and `200`.
+  - Connects strictly over TLS 1.2+ with SPKI SHA-256 pinning, measures TLS handshake & per-request latency percentiles, runs concurrent login bursts, answer bursts, heartbeats, and simultaneous submissions, verifies every student's Ed25519 receipt signature, probes wrong-SPKI refusal and student-token `403 FORBIDDEN` rejection on `/v1/teacher/dashboard`, confirms zero answer-key leakage on `/v1/exam`, audits generated reports via `SecretLeakScanner`, and automatically downgrades any loopback target (`127.0.0.1`/`localhost`) to non-certifying mode.
 
-### Implemented, NOT Device-Tested
-- **Physical SAF CSV pickers & real multi-device classroom flows:** Interactive `OpenDocument` / `CreateDocument` file pickers on physical Android storage providers and multi-device student traffic during live dashboard polling, regrades, and make-up exams have **not been tested on physical Android hardware**.
-- **Earlier physical-hardware items (from S3–S5):** Real WakeLock/Wi-Fi lock behavior with screen locked, OEM battery killers (Samsung/Xiaomi/OnePlus/Huawei), Battery Saver socket throttling, thermal load while charging, physical flash write latency under `PRAGMA synchronous = FULL`, hardware `AndroidKeyStore` wrapping, and physical Wi-Fi roaming remain **implemented, not device-tested**.
+### Tested Locally — On-Device Isolated Diagnostics & Readiness Certification Panel (`:app`)
+- **`DeviceCertificationBenchmark.kt`:**
+  - Runs an isolated, explicitly `NON-CERTIFYING` on-device benchmark measuring real SQLite WAL `PRAGMA synchronous = FULL` vs `NORMAL` flash commit latencies (using a throwaway DB in `cacheDir`, cleaned up completely in `finally` including `-wal`/`-shm`) and `20,000`-iteration PBKDF2 CPU burst speed.
+- **`HostCertificationSection.kt`, `HostReadinessScreen.kt`, `HostAppShell.kt`, `HostViewModel.kt`, `MainActivity.kt`, `HostStatusScreen.kt`, `strings.xml`:**
+  - Added **Device Certification & Diagnostics** panel on the Readiness tab with tailored OEM background guidance, the non-certifying Flash & CPU Diagnostic button (blocked while an exam is `ACTIVE`), interactive 11-scenario Field Acceptance Checklist, and zero-permission Android SAF export (`CreateDocument("text/markdown")`).
+
+### Implemented, NOT Device-Tested (Requires Real Hardware & Classroom Wi-Fi)
+- **Physical multi-device certification (Scenarios 1–11):** Multi-hour foreground service survival, swipe-from-recents/screen-lock/Battery Saver behavior, force-stop recovery mid-traffic, Wi-Fi switch/IP change, overheating while charging, interactive SAF pickers, physical flash write latency under `PRAGMA synchronous = FULL`, hardware `AndroidKeyStore`, and tiered `10/30/60/100/200` runs over real Wi-Fi have **not been executed on physical Android devices**. Accordingly, `DeviceCapacityRegister.certifiedEntries` remains intentionally empty (`0` certified devices).
 
 ### Prepared, Awaiting Green GitHub Run
 - **`/.github/workflows/build.yml` (`Android Server CI`):**
-  - Configured for `api/openapi.yaml` schema validation, `:engine:test`, `:app:testDebugUnitTest`, and `:app:assembleDebug`.
+  - Updated to validate both `api/openapi.yaml` and `api/teacher-openapi.yaml` and run `:engine:test`, `:loadtest:test`, `:app:testDebugUnitTest`, and `:app:assembleDebug`.
   - **Status:** workflow prepared, awaiting a green GitHub run (not claimed verified until an owner-reported GitHub Actions run passes).
 
 ---
 
-## Not Completed (Planned for Later Milestone — Not Started)
+## Remaining Field Work (Requires Physical Android Hardware)
 
-- **S7 (Device certification):** Physical Wi-Fi, flash write-latency benchmarks, overheating/low-battery field tests, OEM battery-killer notes, and tiered student load tests (10–200) on target hardware; review replacing `net.i2p.crypto:eddsa:0.3.0`.
+- **Physical Device Certification Runs (S7 Field Execution):** Install the debug/release APK on each target Android host model, run the on-device Flash & CPU Diagnostic, execute the 11 field acceptance scenarios, and run tiered external Wi-Fi load tests from a laptop via `:loadtest:run` (`--clients 10`, `30`, `60`, `100`, `200`, plus separate hotspot test). Record only passing physical-device capacities in `DeviceCapacityRegister` and the table below.
 
 ---
 
-## Files Changed / Added in Milestone S6
+## Files Changed / Added in Milestone S7
 
-- `api/teacher-openapi.yaml` (NEW — `0.1.0-draft`)
-- `engine/src/main/kotlin/com/exammaker/engine/model/DomainModels.kt`
-- `engine/src/main/kotlin/com/exammaker/engine/backup/BackupModels.kt`
-- `engine/src/main/kotlin/com/exammaker/engine/persistence/Repositories.kt`
-- `engine/src/main/kotlin/com/exammaker/engine/persistence/InMemoryRepositories.kt`
-- `engine/src/main/kotlin/com/exammaker/engine/teacher/TeacherModels.kt` (NEW)
-- `engine/src/main/kotlin/com/exammaker/engine/teacher/RosterCsvParser.kt` (NEW)
-- `engine/src/main/kotlin/com/exammaker/engine/teacher/ExamGradingEngine.kt` (NEW)
-- `engine/src/main/kotlin/com/exammaker/engine/teacher/ResultsCsvExporter.kt` (NEW)
-- `engine/src/main/kotlin/com/exammaker/engine/teacher/TeacherSampleExamFactory.kt` (NEW)
-- `engine/src/main/kotlin/com/exammaker/engine/teacher/TeacherDashboardBuilder.kt` (NEW)
-- `engine/src/main/kotlin/com/exammaker/engine/ExamEngine.kt`
-- `engine/src/test/kotlin/com/exammaker/engine/TeacherFeaturesTest.kt` (NEW)
-- `app/src/main/java/com/example/host/persistence/ExamHostEntities.kt`
-- `app/src/main/java/com/example/host/persistence/ExamHostDatabase.kt`
-- `app/src/main/java/com/example/host/persistence/RoomExamStore.kt`
-- `app/src/main/java/com/example/host/server/ExamMakerKtorApp.kt`
-- `app/src/main/java/com/example/host/service/ExamServerService.kt`
-- `app/src/main/java/com/example/host/ui/HostViewModel.kt`
-- `app/src/main/java/com/example/host/ui/TeacherDashboardScreen.kt` (NEW)
-- `app/src/main/java/com/example/host/ui/TeacherResultsScreen.kt` (NEW)
+- `gradle/libs.versions.toml` (replaced `net.i2p.crypto:eddsa` with `org.bouncycastle:bcprov-jdk18on:1.78.1`)
+- `settings.gradle.kts` (added `include(":loadtest")`)
+- `engine/build.gradle.kts` (switched to `libs.bcprov`)
+- `engine/src/main/kotlin/com/exammaker/engine/crypto/CryptoPrimitives.kt` (migrated `Ed25519KeyPair` to BouncyCastle lightweight `Ed25519Signer`)
+- `engine/src/main/kotlin/com/exammaker/engine/certification/CertificationModels.kt` (NEW)
+- `engine/src/main/kotlin/com/exammaker/engine/certification/CertificationEvaluator.kt` (NEW)
+- `engine/src/main/kotlin/com/exammaker/engine/certification/CertificationReportExporter.kt` (NEW)
+- `engine/src/test/kotlin/com/exammaker/engine/CertificationSuiteTest.kt` (NEW)
+- `loadtest/build.gradle.kts` (NEW)
+- `loadtest/src/main/kotlin/com/exammaker/loadtest/ExamHostLoadRunner.kt` (NEW)
+- `loadtest/src/main/kotlin/com/exammaker/loadtest/LoadTestMain.kt` (NEW)
+- `loadtest/src/test/kotlin/com/exammaker/loadtest/LoadTestRunnerTest.kt` (NEW)
+- `app/src/main/java/com/example/host/certification/DeviceCertificationBenchmark.kt` (NEW)
+- `app/src/main/java/com/example/host/ui/HostCertificationSection.kt` (NEW)
+- `app/src/main/java/com/example/host/ui/HostReadinessScreen.kt`
 - `app/src/main/java/com/example/host/ui/HostAppShell.kt`
+- `app/src/main/java/com/example/host/ui/HostViewModel.kt`
+- `app/src/main/java/com/example/host/ui/HostStatusScreen.kt`
 - `app/src/main/java/com/example/MainActivity.kt`
 - `app/src/main/res/values/strings.xml`
-- `app/src/test/java/com/example/host/ExamMakerKtorRoutesTest.kt`
-- `app/src/test/java/com/example/host/RoomPersistenceAndBackupTest.kt`
-- `app/src/test/java/com/example/host/TeacherUiTest.kt` (NEW)
+- `app/src/test/java/com/example/host/DeviceCertificationTest.kt` (NEW)
+- `.github/workflows/build.yml`
 - `QUESTIONS.md`, `STATUS.md`
 
 ---
 
-## Tests Run (Milestone S6 Verification)
+## Tests Run (Milestone S7 Verification)
 
 | Check / Command | Result | Exact Observed Scope |
 |---|---|---|
-| `./gradlew :engine:test :app:testDebugUnitTest :app:assembleDebug --rerun-tasks --console=plain` | PASSED (`48s`, 52 tasks executed) | `:engine:test`: **49/49 passed** (`TeacherFeaturesTest`: 8 — roster CSV/PIN/sections, live dashboard & plain status + Needs Review + Practice Mode, PIN reset session revocation, grading & question analysis, auditable regrade key/void/points, formula-injection-safe CSV export, make-up exam audit preservation, strict student-token 403 separation; `HostReadinessEvaluatorTest`: 7; `BackupCodecTest`: 3; `ContractTestVectorsTest`: 3; `TlsAndQrTest`: 3; `ExamEngineTest`: 25).<br>`:app:testDebugUnitTest`: **30/30 passed** (`TeacherUiTest`: 3 — locked gate, Dashboard unlocked state/Needs Review/roster recovery/PIN banner, Results grades/question analysis/regrade dialog; `ExamMakerKtorRoutesTest`: 9 — including full S6 `/v1/teacher/*` lifecycle, `403 FORBIDDEN` student-token rejection, query-token rejection, and zero answer-key leakage; `RoomPersistenceAndBackupTest`: 8 — including `MIGRATION_2_3`, active-exam v2->v3 block, and `resetForMakeUpExam` under `ON DELETE RESTRICT`; `PowerAndReadinessTest`: 4; `ExampleRobolectricTest`: 5; `ExampleUnitTest`: 1).<br>`:app:assembleDebug`: debug APK built cleanly. |
+| `./gradlew :engine:test :loadtest:test :app:testDebugUnitTest :app:assembleDebug --rerun-tasks --console=plain` | PASSED (`1m 17s`, 56 tasks executed) | `:engine:test`: **57/57 passed** (`CertificationSuiteTest`: 8 — BouncyCastle Ed25519 sign/verify/tamper, latency percentiles, Section 7 loopback non-certifying rule, physical Wi-Fi & hotspot register entries, threshold failure checks, `SecretLeakScanner`, `OemGuidanceCatalog`, Markdown report export; `ContractTestVectorsTest`: 3 — all 3 `api/openapi.yaml` vectors verified on BouncyCastle Ed25519; `TeacherFeaturesTest`: 8; `HostReadinessEvaluatorTest`: 7; `BackupCodecTest`: 3; `TlsAndQrTest`: 3; `ExamEngineTest`: 25).<br>`:loadtest:test`: **1/1 passed** (`LoadTestRunnerTest`: live pinned HTTPS TLS 1.2+ 10-student concurrent burst, 30 acked answers, 10 verified Ed25519 receipts, wrong-SPKI refusal, student-token `403` refusal on `/v1/teacher/dashboard`, zero answer-key leak, clean secret-leak scan, and automatic Section 7 loopback non-certifying downgrade).<br>`:app:testDebugUnitTest`: **33/33 passed** (`DeviceCertificationTest`: 3 — isolated SQLite WAL `FULL`/`NORMAL` + PBKDF2 benchmark & temp-file cleanup, Readiness Certification UI/OEM guide/checklist cycling/SAF export button, active-exam diagnostic disable guard; `TeacherUiTest`: 3; `ExamMakerKtorRoutesTest`: 9; `RoomPersistenceAndBackupTest`: 8; `PowerAndReadinessTest`: 4; `ExampleRobolectricTest`: 5; `ExampleUnitTest`: 1).<br>`:app:assembleDebug`: debug APK built cleanly. |
 | `compile_applet` | PASSED | Full AI Studio Android build succeeded. |
 | `.github/workflows/build.yml` (GitHub Actions) | **Prepared, not yet verified** | Workflow prepared, awaiting a green GitHub run (not claimed verified until an owner-reported GitHub Actions run passes). |
 
@@ -108,12 +99,12 @@
 
 | Device model | Android version | Network setup | Validated capacity | Notes |
 |---|---|---|---|---|
-| *(not tested)* | — | — | — | No physical device acceptance tests have been run yet (scheduled for Milestone S7). |
+| *(not tested)* | — | — | — | No physical multi-device Wi-Fi acceptance tests have been run on real Android hardware yet. Run `:loadtest:run` over classroom Wi-Fi and update this table only with passing physical-device evidence. |
 
 ---
 
 ## Known Issues & Security Notes
 
-- **Physical device verification pending:** Real SAF CSV pickers, multi-device classroom polling, WakeLock/Wi-Fi lock behavior with screen locked, OEM battery killers, Battery Saver socket throttling, thermal load while charging, physical flash write latency, hardware `AndroidKeyStore`, and real Wi-Fi roaming have not been exercised on device hardware yet.
-- **Ed25519 provider (`net.i2p.crypto:eddsa:0.3.0`):** Works on Android API 24+ and JVM 11+, but should be security-reviewed or replaced with a maintained provider before production release.
-- **No physical capacity claims:** Capacity register stays empty until Milestone S7 real-device Wi-Fi certification passes.
+- **Ed25519 provider upgraded:** Replaced unmaintained `net.i2p.crypto:eddsa:0.3.0` with maintained BouncyCastle lightweight Ed25519 (`org.bouncycastle:bcprov-jdk18on:1.78.1`), verified bit-for-bit against all `api/openapi.yaml` `x-test-vectors`.
+- **Physical device verification pending:** Real SAF pickers, multi-device Wi-Fi load tiers (`10/30/60/100/200`), WakeLock/Wi-Fi lock behavior with screen locked, OEM battery killers, Battery Saver socket throttling, thermal load while charging, physical flash write latency, hardware `AndroidKeyStore`, and real Wi-Fi roaming have not been exercised on device hardware yet.
+- **No physical capacity claims:** Capacity register stays empty until physical-device Wi-Fi acceptance tests pass.

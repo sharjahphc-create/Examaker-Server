@@ -20,6 +20,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.host.backup.SafBackupManager
 import com.example.host.power.HostReadinessProbe
+import com.example.host.ui.CertificationCallbacks
 import com.example.host.ui.HostAppShell
 import com.example.host.ui.HostViewModel
 import com.example.host.ui.TeacherCallbacks
@@ -99,6 +100,14 @@ class MainActivity : ComponentActivity() {
           }
         }
 
+        val exportCertReportLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.CreateDocument("text/markdown"),
+        ) { targetUri ->
+          if (targetUri != null) {
+            hostViewModel.onExportCertificationReportSelected(targetUri)
+          }
+        }
+
         HostAppShell(
           state = uiState,
           needsNotificationPermission = !hasNotificationPermission,
@@ -160,6 +169,17 @@ class MainActivity : ComponentActivity() {
             onCreateMakeUpExam = hostViewModel::createMakeUpExam,
             onDismissGeneratedPins = hostViewModel::dismissGeneratedPins,
             onClearTeacherMessages = hostViewModel::clearTeacherMessages,
+          ),
+          certificationCallbacks = CertificationCallbacks(
+            onRunDiagnosticBenchmark = hostViewModel::runOnDeviceDiagnosticBenchmark,
+            onCycleChecklistScenario = hostViewModel::cycleChecklistScenario,
+            onExportCertificationReport = {
+              val modelSlug = (android.os.Build.MODEL ?: "android_host")
+                .lowercase()
+                .filter { it.isLetterOrDigit() || it == '_' }
+                .ifBlank { "android_host" }
+              exportCertReportLauncher.launch("exammaker_cert_${modelSlug}.md")
+            },
           ),
         )
       }

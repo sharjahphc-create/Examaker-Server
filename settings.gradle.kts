@@ -26,3 +26,4 @@ rootProject.name = "ExamMaker Host"
 
 include(":app")
 include(":engine")
+include(":loadtest")

@@ -8,12 +8,9 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
-import net.i2p.crypto.eddsa.EdDSAEngine
-import net.i2p.crypto.eddsa.EdDSAPrivateKey
-import net.i2p.crypto.eddsa.EdDSAPublicKey
-import net.i2p.crypto.eddsa.spec.EdDSANamedCurveTable
-import net.i2p.crypto.eddsa.spec.EdDSAPrivateKeySpec
-import net.i2p.crypto.eddsa.spec.EdDSAPublicKeySpec
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -131,42 +128,48 @@ object CanonicalJson {
 }
 
 /**
- * Ed25519 key pair and signer using pure-Java `net.i2p.crypto:eddsa` (zero Android imports,
- * works identically on JVM 11+ and Android API 24+).
+ * Ed25519 key pair and signer using BouncyCastle's actively maintained lightweight RFC 8032
+ * implementation (`org.bouncycastle.crypto.signers.Ed25519Signer`).
+ *
+ * Uses lightweight classes directly without registering a global JCA security provider so it never
+ * conflicts with Android's built-in provider and works identically on JVM 11+ and Android API 24+.
  */
 class Ed25519KeyPair private constructor(
-  private val privateKey: EdDSAPrivateKey,
-  private val publicKey: EdDSAPublicKey,
+  private val privateKey: Ed25519PrivateKeyParameters,
+  private val publicKey: Ed25519PublicKeyParameters,
 ) {
-  fun seedBytesCopy(): ByteArray = privateKey.seed.copyOf()
+  fun seedBytesCopy(): ByteArray = privateKey.encoded
 
-  fun publicKeyBytes(): ByteArray = publicKey.abyte.copyOf()
+  fun publicKeyBytes(): ByteArray = publicKey.encoded
 
   fun publicKeyBase64Url(): String =
     Base64.getUrlEncoder().withoutPadding().encodeToString(publicKeyBytes())
 
   fun signUtf8(message: String): String {
-    val engine = EdDSAEngine(MessageDigest.getInstance(CURVE_SPEC.hashAlgorithm))
-    engine.initSign(privateKey)
-    engine.update(message.toByteArray(Charsets.UTF_8))
-    val signature = engine.sign()
+    val payload = message.toByteArray(Charsets.UTF_8)
+    val signer = Ed25519Signer()
+    signer.init(true, privateKey)
+    signer.update(payload, 0, payload.size)
+    val signature = signer.generateSignature()
     return Base64.getUrlEncoder().withoutPadding().encodeToString(signature)
   }
 
   companion object {
-    private val CURVE_SPEC = EdDSANamedCurveTable.getByName("Ed25519")
-
     fun fromSeed(seed32: ByteArray): Ed25519KeyPair {
       require(seed32.size == 32) { "Ed25519 seed must be exactly 32 bytes" }
-      val privSpec = EdDSAPrivateKeySpec(seed32, CURVE_SPEC)
-      val pubSpec = EdDSAPublicKeySpec(privSpec.a, CURVE_SPEC)
-      return Ed25519KeyPair(EdDSAPrivateKey(privSpec), EdDSAPublicKey(pubSpec))
+      val priv = Ed25519PrivateKeyParameters(seed32, 0)
+      val pub = priv.generatePublicKey()
+      return Ed25519KeyPair(priv, pub)
     }
 
     fun generateRandom(secureRandom: SecureRandom = SecureRandom()): Ed25519KeyPair {
       val seed = ByteArray(32)
       secureRandom.nextBytes(seed)
-      return fromSeed(seed)
+      return try {
+        fromSeed(seed)
+      } finally {
+        seed.fill(0)
+      }
     }
 
     fun verifyUtf8(
@@ -178,11 +181,12 @@ class Ed25519KeyPair private constructor(
         val pubBytes = Base64.getUrlDecoder().decode(publicKeyBase64Url)
         val sigBytes = Base64.getUrlDecoder().decode(signatureBase64Url)
         if (pubBytes.size != 32 || sigBytes.size != 64) return false
-        val pubKey = EdDSAPublicKey(EdDSAPublicKeySpec(pubBytes, CURVE_SPEC))
-        val engine = EdDSAEngine(MessageDigest.getInstance(CURVE_SPEC.hashAlgorithm))
-        engine.initVerify(pubKey)
-        engine.update(message.toByteArray(Charsets.UTF_8))
-        engine.verify(sigBytes)
+        val pubKey = Ed25519PublicKeyParameters(pubBytes, 0)
+        val payload = message.toByteArray(Charsets.UTF_8)
+        val verifier = Ed25519Signer()
+        verifier.init(false, pubKey)
+        verifier.update(payload, 0, payload.size)
+        verifier.verifySignature(sigBytes)
       } catch (_: Exception) {
         false
       }

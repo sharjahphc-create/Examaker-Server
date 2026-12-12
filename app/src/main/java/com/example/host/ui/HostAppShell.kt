@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.exammaker.engine.certification.AcceptanceChecklistScenarioId
 import com.exammaker.engine.readiness.ReadinessSeverity
 import com.exammaker.engine.teacher.ConfigureExamRequest
 import com.exammaker.engine.teacher.MakeUpExamRequest
@@ -68,6 +69,12 @@ data class TeacherCallbacks(
   val onClearTeacherMessages: () -> Unit = {},
 )
 
+data class CertificationCallbacks(
+  val onRunDiagnosticBenchmark: () -> Unit = {},
+  val onCycleChecklistScenario: (AcceptanceChecklistScenarioId) -> Unit = {},
+  val onExportCertificationReport: () -> Unit = {},
+)
+
 @Composable
 fun HostAppShell(
   state: HostUiState,
@@ -91,6 +98,7 @@ fun HostAppShell(
   onRefreshReadiness: () -> Unit,
   onOpenBatterySettings: () -> Unit,
   teacherCallbacks: TeacherCallbacks = TeacherCallbacks(),
+  certificationCallbacks: CertificationCallbacks = CertificationCallbacks(),
   initialDestination: HostDestination = HostDestination.HOST,
 ) {
   var currentDestination by rememberSaveable { mutableStateOf(initialDestination) }
@@ -200,6 +208,7 @@ fun HostAppShell(
             onRefreshReadiness = onRefreshReadiness,
             onOpenBatterySettings = onOpenBatterySettings,
             teacherCallbacks = teacherCallbacks,
+            certificationCallbacks = certificationCallbacks,
             childWindowInsets = WindowInsets.safeDrawing,
           )
         }
@@ -300,6 +309,7 @@ fun HostAppShell(
             onRefreshReadiness = onRefreshReadiness,
             onOpenBatterySettings = onOpenBatterySettings,
             teacherCallbacks = teacherCallbacks,
+            certificationCallbacks = certificationCallbacks,
             childWindowInsets = WindowInsets.statusBars,
           )
         }
@@ -374,6 +384,7 @@ private fun ActiveDestinationContent(
   onRefreshReadiness: () -> Unit,
   onOpenBatterySettings: () -> Unit,
   teacherCallbacks: TeacherCallbacks,
+  certificationCallbacks: CertificationCallbacks,
   childWindowInsets: WindowInsets,
 ) {
   when (destination) {
@@ -418,6 +429,9 @@ private fun ActiveDestinationContent(
       state = state,
       onRefreshReadiness = onRefreshReadiness,
       onOpenBatterySettings = onOpenBatterySettings,
+      onRunDiagnosticBenchmark = certificationCallbacks.onRunDiagnosticBenchmark,
+      onCycleChecklistScenario = certificationCallbacks.onCycleChecklistScenario,
+      onExportCertificationReport = certificationCallbacks.onExportCertificationReport,
       contentWindowInsets = childWindowInsets,
     )
   }

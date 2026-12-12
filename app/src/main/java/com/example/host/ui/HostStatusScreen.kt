@@ -1025,6 +1025,7 @@ private fun UpcomingMilestonesSection() {
       stringResource(R.string.milestone_s4),
       stringResource(R.string.milestone_s5),
       stringResource(R.string.milestone_s6),
+      stringResource(R.string.milestone_s7),
     )
     items.forEach { line ->
       Text(

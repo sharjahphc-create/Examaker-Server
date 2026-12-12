@@ -12,7 +12,15 @@ import com.example.host.service.BackupHistorySummary
 import com.example.host.service.HostController
 import com.example.host.service.HostRuntimeState
 import com.example.host.service.ServerStatusSnapshot
+import com.example.host.certification.DeviceCertificationBenchmark
 import com.exammaker.engine.backup.RecoveryReport
+import com.exammaker.engine.certification.AcceptanceChecklistScenarioId
+import com.exammaker.engine.certification.AcceptanceScenarioResult
+import com.exammaker.engine.certification.CertificationEvaluator
+import com.exammaker.engine.certification.CertificationReportExporter
+import com.exammaker.engine.certification.OnDeviceDiagnosticBenchmark
+import com.exammaker.engine.certification.ScenarioStatus
+import com.exammaker.engine.certification.SerializableDeviceIdentity
 import com.exammaker.engine.crypto.Sha256
 import com.exammaker.engine.model.ExamStatus
 import com.exammaker.engine.readiness.HostReadinessReport
@@ -84,6 +92,11 @@ data class HostUiState(
   val teacherErrorMessage: String? = null,
   val lastGeneratedPins: List<GeneratedStudentPin> = emptyList(),
   val isTeacherBusy: Boolean = false,
+  // Milestone S7 — Device Certification & On-Device Diagnostics
+  val diagnosticBenchmark: OnDeviceDiagnosticBenchmark? = null,
+  val isDiagnosticRunning: Boolean = false,
+  val certificationChecklist: List<AcceptanceScenarioResult> = CertificationEvaluator.defaultAcceptanceChecklist(),
+  val certificationStatusMessage: String? = null,
 )
 
 private data class HostBusyFlags(
@@ -91,6 +104,13 @@ private data class HostBusyFlags(
   val authenticating: Boolean = false,
   val backupBusy: Boolean = false,
   val teacherBusy: Boolean = false,
+)
+
+private data class CertificationUiState(
+  val benchmark: OnDeviceDiagnosticBenchmark? = null,
+  val isRunning: Boolean = false,
+  val checklist: List<AcceptanceScenarioResult> = CertificationEvaluator.defaultAcceptanceChecklist(),
+  val statusMessage: String? = null,
 )
 
 class HostViewModel(application: Application) : AndroidViewModel(application) {
@@ -101,9 +121,10 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   private val isAuthenticatingAdmin = MutableStateFlow(false)
   private val isBackupBusy = MutableStateFlow(false)
   private val isTeacherBusy = MutableStateFlow(false)
+  private val certificationState = MutableStateFlow(CertificationUiState())
   private var environmentObserverHandle: AutoCloseable? = null
 
-  val uiState: StateFlow<HostUiState> = combine(
+  private val baseUiState = combine(
     HostController.status,
     nowTickMs,
     detectedLanIp,
@@ -112,7 +133,19 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       HostBusyFlags(probing = probing, authenticating = auth, backupBusy = backup, teacherBusy = teacher)
     },
   ) { snapshot, nowMs, fallbackIp, probe, flags ->
-    buildUiState(snapshot, nowMs, fallbackIp, probe, flags)
+    buildUiState(snapshot, nowMs, fallbackIp, probe, flags, CertificationUiState())
+  }
+
+  val uiState: StateFlow<HostUiState> = combine(
+    baseUiState,
+    certificationState,
+  ) { base, cert ->
+    base.copy(
+      diagnosticBenchmark = cert.benchmark,
+      isDiagnosticRunning = cert.isRunning,
+      certificationChecklist = cert.checklist,
+      certificationStatusMessage = cert.statusMessage,
+    )
   }.stateIn(
     scope = viewModelScope,
     started = SharingStarted.WhileSubscribed(5_000L),
@@ -122,6 +155,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       fallbackIp = detectedLanIp.value,
       probe = null,
       flags = HostBusyFlags(),
+      cert = CertificationUiState(),
     ),
   )
 
@@ -359,6 +393,86 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  // --- Milestone S7 Device Certification & On-Device Diagnostics ---
+
+  fun runOnDeviceDiagnosticBenchmark() {
+    if (uiState.value.examStatus == ExamStatus.ACTIVE || certificationState.value.isRunning) return
+    viewModelScope.launch {
+      certificationState.value = certificationState.value.copy(
+        isRunning = true,
+        statusMessage = null,
+      )
+      val outcome = withContext(Dispatchers.IO) {
+        runCatching { DeviceCertificationBenchmark.runDiagnostic(getApplication()) }
+      }
+      outcome.onSuccess { result ->
+        certificationState.value = certificationState.value.copy(
+          benchmark = result,
+          isRunning = false,
+          statusMessage = "Diagnostic complete (non-certifying).",
+        )
+      }.onFailure { err ->
+        certificationState.value = certificationState.value.copy(
+          isRunning = false,
+          statusMessage = "Diagnostic failed: ${err.message ?: err.javaClass.simpleName}",
+        )
+      }
+    }
+  }
+
+  fun cycleChecklistScenario(scenarioId: AcceptanceChecklistScenarioId) {
+    val current = certificationState.value
+    val updated = current.checklist.map { item ->
+      if (item.scenarioId != scenarioId) {
+        item
+      } else {
+        val next = when (item.status) {
+          ScenarioStatus.NOT_RUN -> ScenarioStatus.PASSED
+          ScenarioStatus.PASSED -> ScenarioStatus.FAILED
+          ScenarioStatus.FAILED -> ScenarioStatus.BLOCKED
+          ScenarioStatus.BLOCKED -> ScenarioStatus.NOT_RUN
+        }
+        item.copy(status = next, recordedAtMs = System.currentTimeMillis())
+      }
+    }
+    certificationState.value = current.copy(checklist = updated)
+  }
+
+  fun onExportCertificationReportSelected(uri: Uri) {
+    viewModelScope.launch {
+      val snapshot = uiState.value
+      val deviceIdentity = snapshot.readinessReport?.deviceIdentity?.let {
+        SerializableDeviceIdentity.from(it)
+      } ?: SerializableDeviceIdentity(
+        manufacturer = android.os.Build.MANUFACTURER.orEmpty(),
+        model = android.os.Build.MODEL.orEmpty(),
+        androidRelease = android.os.Build.VERSION.RELEASE.orEmpty(),
+        sdkInt = android.os.Build.VERSION.SDK_INT,
+      )
+      val reportMarkdown = CertificationReportExporter.toMarkdownReport(
+        device = deviceIdentity,
+        diagnosticBenchmark = certificationState.value.benchmark,
+        loadRuns = emptyList(),
+        checklist = certificationState.value.checklist,
+      )
+      val writeResult = withContext(Dispatchers.IO) {
+        runCatching {
+          getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+            out.write(reportMarkdown.toByteArray(Charsets.UTF_8))
+            out.flush()
+          } ?: error("Unable to open destination file.")
+        }
+      }
+      certificationState.value = certificationState.value.copy(
+        statusMessage = if (writeResult.isSuccess) {
+          "Certification report exported (zero secrets)."
+        } else {
+          "Export failed: ${writeResult.exceptionOrNull()?.message ?: "unknown error"}"
+        },
+      )
+    }
+  }
+
   fun probeLocalHello() {
     val current = uiState.value
     if (current.runtimeState != HostRuntimeState.RUNNING) return
@@ -411,6 +525,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     fallbackIp: String?,
     probe: String?,
     flags: HostBusyFlags,
+    cert: CertificationUiState,
   ): HostUiState {
     val uptimeMs = if (snapshot.state == HostRuntimeState.RUNNING && snapshot.startedAtMs != null) {
       (nowMs - snapshot.startedAtMs).coerceAtLeast(0L)
@@ -458,6 +573,10 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       teacherErrorMessage = snapshot.teacherErrorMessage,
       lastGeneratedPins = snapshot.lastGeneratedPins,
       isTeacherBusy = flags.teacherBusy,
+      diagnosticBenchmark = cert.benchmark,
+      isDiagnosticRunning = cert.isRunning,
+      certificationChecklist = cert.checklist,
+      certificationStatusMessage = cert.statusMessage,
     )
   }
 

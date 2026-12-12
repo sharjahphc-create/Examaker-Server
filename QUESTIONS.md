@@ -45,9 +45,9 @@ This file records repository gaps, decided choices, and open items across Milest
    - **Decided:** `POST /v1/answers` enforces `8192` bytes (8 KB) and all other JSON POST routes (`/v1/login`, `/v1/heartbeat`, `/v1/submission`, `/v1/lifecycle-events`) enforce `4096` bytes (4 KB) **before** reading/buffering the stream (checking `Content-Length` upfront and aborting chunked streams at `limit + 1` bytes with `413 PAYLOAD_TOO_LARGE`).
    - Other defaults in `EngineSecurityConfig`: `50` events/batch, `5,000` chars `SHORT_ANSWER`, `5` failed logins -> `5` min lockout, `10` failed logins/min per client IP, `30 s` heartbeat threshold. Tune before S7 if needed.
 
-9. **Ed25519 library & Android API 24 compatibility — Decided (pre-release review required)**
-   - **Decided:** Keep `net.i2p.crypto:eddsa:0.3.0` in `:engine` for S2–S6 (works on JVM 11+ and Android API 24+; JDK `Signature.getInstance("Ed25519")` requires API 33+).
-   - **Pre-release security action:** Because `net.i2p.crypto:eddsa:0.3.0` is an older, unmaintained library, review replacing or wrapping it with a maintained provider (for example BouncyCastle `bcprov` or platform-guarded API 33+ Ed25519) before any production release.
+9. **Ed25519 library & Android API 24 compatibility — Decided & Upgraded (Milestone S7)**
+   - **Decided:** Replaced unmaintained `net.i2p.crypto:eddsa:0.3.0` with actively maintained **BouncyCastle lightweight Ed25519** (`org.bouncycastle:bcprov-jdk18on:1.78.1`, `Ed25519Signer` / `Ed25519PrivateKeyParameters` / `Ed25519PublicKeyParameters`) in `:engine`.
+   - Uses lightweight classes directly without registering a global JCA provider so it never conflicts with Android's built-in provider and works identically on JVM 11+ and Android API 24+. All three `api/openapi.yaml` `x-test-vectors` (including the exact Ed25519 receipt signature) pass bit-for-bit.
    - `Pbkdf2HmacSha256PinHasher` continues using `javax.crypto.Mac("HmacSHA256")` (API 1+ / JVM 11+).
 
 10. **PBKDF2 iteration count — Decided baseline (`20,000`), benchmark on real devices in S7**
@@ -93,6 +93,12 @@ This file records repository gaps, decided choices, and open items across Milest
     - **Roster CSV import & one-time PIN handling:** Supports UTF-8 BOM, quoted fields, optional `section` column, and optional PIN column (auto-generating 6-digit PINs via `SecureRandom` when omitted). Generated PINs are held strictly in memory for the current unlocked teacher session, shown in a dismissible one-time card, and cleared immediately when the teacher locks the console or stops the host.
     - **Room schema `v2 -> v3` (`MIGRATION_2_3`):** Adds `section TEXT NOT NULL DEFAULT ''` to `roster_entries` with zero destructive fallback while preserving `ExamHostDatabase.assertMigrationSafe` so migrations cannot run during an `ACTIVE` exam.
     - **Make-up exams & audit integrity:** `createMakeUpExam` clones exam settings/questions, links `parentExamId`, filters only selected students (defaulting to absent/unsubmitted roster entries), and resets per-exam runtime/submission/answer tables in child-before-parent order under `ON DELETE RESTRICT` while preserving `audit_entries` and `admin_tokens` intact.
+
+18. **Milestone S7 Decisions (Device Certification Tooling, Isolated Diagnostics & Capacity Register Guard) — Decided**
+    - **Physical-only capacity certification (Handover Section 7):** `CertificationEvaluator` and `ExamHostLoadRunner` strictly forbid certifying classroom capacity from localhost or simulated tests. Loopback hosts (`127.0.0.1`, `localhost`, `::1`) are automatically downgraded to `LOCALHOST_SELF_BENCHMARK` / `LOOPBACK_NON_CERTIFYING`, and `DeviceCapacityRegister.certifiedEntries` remains empty until real multi-device Wi-Fi field runs pass on target hardware.
+    - **External pure-JVM `:loadtest` CLI module:** Placed external HTTPS load-test tooling in a dedicated `:loadtest` Gradle module so `:engine` stays minimal and engineers can run tiered bursts (`10`, `30`, `60`, `100`, `200`) from a laptop over real classroom Wi-Fi with TLS 1.2+ SPKI pinning, Ed25519 receipt verification, negative security probes (wrong SPKI refusal + student-token `403` refusal), and zero-secret Markdown/JSON evidence export.
+    - **Isolated on-device storage & CPU diagnostic (`DeviceCertificationBenchmark`):** Measures real SQLite WAL `PRAGMA synchronous = FULL` vs `NORMAL` flash write latencies and `20,000`-iteration PBKDF2 login CPU cost inside a throwaway temp database in `cacheDir` (deleted in `finally`), disabled while an exam is `ACTIVE`, and labeled `NON-CERTIFYING` everywhere.
+    - **Zero-permission report export:** Certification reports export via Android SAF (`CreateDocument("text/markdown")`) with zero extra manifest permissions.
 
 ---
 

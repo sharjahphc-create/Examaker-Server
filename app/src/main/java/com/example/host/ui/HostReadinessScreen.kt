@@ -82,6 +82,9 @@ fun HostReadinessScreen(
   state: HostUiState,
   onRefreshReadiness: () -> Unit,
   onOpenBatterySettings: () -> Unit,
+  onRunDiagnosticBenchmark: () -> Unit = {},
+  onCycleChecklistScenario: (com.exammaker.engine.certification.AcceptanceChecklistScenarioId) -> Unit = {},
+  onExportCertificationReport: () -> Unit = {},
   contentWindowInsets: WindowInsets = WindowInsets.safeDrawing,
   modifier: Modifier = Modifier,
 ) {
@@ -179,6 +182,19 @@ fun HostReadinessScreen(
           wakeLockHeld = state.wakeLockHeld,
           wifiLockHeld = state.wifiLockHeld,
           isDark = isDark,
+        )
+
+        DeviceCertificationPanel(
+          manufacturer = report?.deviceIdentity?.manufacturer ?: android.os.Build.MANUFACTURER.orEmpty(),
+          examStatus = state.examStatus,
+          diagnosticBenchmark = state.diagnosticBenchmark,
+          isDiagnosticRunning = state.isDiagnosticRunning,
+          certificationChecklist = state.certificationChecklist,
+          certificationStatusMessage = state.certificationStatusMessage,
+          isDark = isDark,
+          onRunDiagnosticBenchmark = onRunDiagnosticBenchmark,
+          onCycleChecklistScenario = onCycleChecklistScenario,
+          onExportCertificationReport = onExportCertificationReport,
         )
 
         Spacer(modifier = Modifier.height(16.dp))

@@ -49,14 +49,14 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Validate OpenAPI contract
+      - name: Validate OpenAPI contracts
         run: |
           python3 -m pip install --upgrade pip
           pip install pyyaml openapi-spec-validator
-          python3 -c "import yaml; from openapi_spec_validator import validate; spec = yaml.safe_load(open('api/openapi.yaml', encoding='utf-8')); validate(spec); print('OpenAPI valid:', spec['info']['title'], spec['info']['version'])"
+          python3 -c "import yaml; from openapi_spec_validator import validate; [validate(yaml.safe_load(open(p, encoding='utf-8'))) for p in ['api/openapi.yaml', 'api/teacher-openapi.yaml']]; print('Student & Teacher OpenAPI contracts valid')"
 
-      - name: Run pure-JVM engine tests
-        run: ./gradlew :engine:test --stacktrace
+      - name: Run pure-JVM engine & loadtest tests
+        run: ./gradlew :engine:test :loadtest:test --stacktrace
 
       - name: Run Android host unit & Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace

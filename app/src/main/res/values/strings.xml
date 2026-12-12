@@ -43,7 +43,8 @@
     <string name="milestone_s3">S3 — TLS 1.2+, QR fingerprint &amp; WSS /v1/live (Done)</string>
     <string name="milestone_s4">S4 — SQLite WAL persistence, backups &amp; recovery (Done)</string>
     <string name="milestone_s5">S5 — Wake/Wi-Fi locks, thermal &amp; battery readiness (Done)</string>
-    <string name="milestone_s6">S6 — Teacher roster, dashboard, grading &amp; export (Active)</string>
+    <string name="milestone_s6">S6 — Teacher roster, dashboard, grading &amp; export (Done)</string>
+    <string name="milestone_s7">S7 — Device certification tooling &amp; capacity register (Tooling Ready)</string>
     <string name="notification_channel_name">Exam Server Status</string>
     <string name="notification_channel_description">Shows live status and a Stop button while the ExamMaker server is active.</string>
     <string name="notification_stop_action">Stop</string>
@@ -173,4 +174,20 @@
     <string name="dialog_makeup_title">Create Make-Up Exam</string>
     <string name="dialog_makeup_body">Creates a fresh make-up sitting using the same questions for students who did not submit, with fresh join code and one-time PINs. The audit chain is preserved.</string>
     <string name="action_create_makeup_confirm">Create Make-Up</string>
+    <!-- Milestone S7 — Device Certification & On-Device Diagnostics -->
+    <string name="cert_section_title">Device Certification &amp; Diagnostics</string>
+    <string name="cert_section_intro">Run isolated flash/CPU diagnostics on this device and track the 11 physical-device acceptance tests. Classroom student capacity is certified only after multi-device Wi-Fi runs pass using the external load-test CLI.</string>
+    <string name="cert_oem_guidance_title">OEM Background Guide: %1$s</string>
+    <string name="cert_benchmark_title">Flash &amp; CPU Diagnostic</string>
+    <string name="cert_non_certifying_badge">NON-CERTIFYING</string>
+    <string name="cert_benchmark_body">Compares SQLite WAL PRAGMA synchronous=FULL vs NORMAL on a temporary database file and measures 20,000-iteration PBKDF2 login CPU speed without touching exam data.</string>
+    <string name="action_run_diagnostic_benchmark">Run Flash &amp; CPU Diagnostic</string>
+    <string name="cert_benchmark_running">Running diagnostic…</string>
+    <string name="cert_benchmark_blocked_active_exam">Pause or end the active exam before running storage diagnostics.</string>
+    <string name="cert_metric_wal_full">SQLite WAL (FULL)</string>
+    <string name="cert_metric_wal_normal">SQLite WAL (NORMAL)</string>
+    <string name="cert_metric_pbkdf2_burst">PBKDF2 200-login burst</string>
+    <string name="cert_checklist_title">Field Acceptance Checklist (11 Scenarios)</string>
+    <string name="cert_checklist_hint">Tap a scenario status badge to record physical-device test outcomes before exporting your report.</string>
+    <string name="action_export_certification_report">Export Certification Report (.md)</string>
 </resources>
