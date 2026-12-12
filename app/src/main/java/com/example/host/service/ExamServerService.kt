@@ -15,11 +15,15 @@ import androidx.core.app.NotificationCompat
 import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
+import com.example.host.crypto.AndroidKeystoreReceiptKeyProvider
 import com.example.host.network.LocalNetworkMonitor
 import com.example.host.server.ExamHttpServer
 import com.exammaker.engine.ExamEngine
 import com.exammaker.engine.crypto.Ed25519KeyPair
 import com.exammaker.engine.crypto.Pbkdf2HmacSha256PinHasher
+import com.exammaker.engine.crypto.ReceiptKeyException
+import com.exammaker.engine.crypto.ReceiptKeyProvider
+import com.exammaker.engine.model.ExamStatus
 import com.exammaker.engine.persistence.InMemoryExamStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,12 +56,24 @@ data class ServerStatusSnapshot(
  * Holds the process-scoped server engine and reactive status snapshot.
  *
  * TODO(Milestone S4): Replace [InMemoryExamStore] with SQLite WAL persistence and crash recovery.
- * TODO(Milestone S3): Load/store Ed25519 receipt signing key in protected Keystore/app-private storage.
  */
 object HostController {
   private val store = InMemoryExamStore()
   private val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = 20_000)
-  private val receiptKeyPair = Ed25519KeyPair.generateRandom()
+
+  private class ContextBoundReceiptKeyProvider : ReceiptKeyProvider {
+    @Volatile
+    var delegate: AndroidKeystoreReceiptKeyProvider? = null
+
+    override fun getOrCreateKeyPair(allowCreate: Boolean): Ed25519KeyPair {
+      val target = delegate ?: throw ReceiptKeyException(
+        "Host storage context is not initialized yet.",
+      )
+      return target.getOrCreateKeyPair(allowCreate = allowCreate)
+    }
+  }
+
+  private val receiptKeyProviderProxy = ContextBoundReceiptKeyProvider()
 
   val engine: ExamEngine = ExamEngine(
     txRunner = store,
@@ -71,17 +87,59 @@ object HostController {
     lifecycleEventRepository = store,
     adminCredentialRepository = store,
     pinHasher = pinHasher,
-    receiptKeyPair = receiptKeyPair,
+    receiptKeyProvider = receiptKeyProviderProxy,
   )
 
   private val _status = MutableStateFlow(ServerStatusSnapshot())
   val status: StateFlow<ServerStatusSnapshot> = _status.asStateFlow()
+
+  @Synchronized
+  fun initialize(context: Context) {
+    if (receiptKeyProviderProxy.delegate == null) {
+      receiptKeyProviderProxy.delegate = AndroidKeystoreReceiptKeyProvider(context.applicationContext)
+    }
+    val provider = receiptKeyProviderProxy.delegate ?: return
+    if (provider.hasPersistedKey()) {
+      try {
+        provider.getOrCreateKeyPair(allowCreate = false)
+      } catch (e: ReceiptKeyException) {
+        reportReceiptKeyFailure(e)
+      }
+    }
+  }
+
+  /**
+   * Fail-closed startup guard for the receipt signing key.
+   * Allows initial key generation only when no exam is active/ended yet and no key file exists;
+   * otherwise validates decryption of the persisted key and refuses to start if corrupt/missing.
+   */
+  @Throws(ReceiptKeyException::class)
+  fun ensureReceiptKeyReady(context: Context) {
+    initialize(context)
+    val examStatus = store.getRuntimeState().status
+    val allowCreate = examStatus == ExamStatus.NOT_STARTED
+    receiptKeyProviderProxy.getOrCreateKeyPair(allowCreate = allowCreate)
+  }
+
+  private fun reportReceiptKeyFailure(e: ReceiptKeyException) {
+    val current = _status.value
+    _status.value = current.copy(
+      state = HostRuntimeState.ERROR,
+      errorMessage = "Signing key error (fail-closed): ${e.message}",
+    )
+  }
 
   internal fun updateStatus(snapshot: ServerStatusSnapshot) {
     _status.value = snapshot
   }
 
   fun startServerFromUi(context: Context) {
+    try {
+      ensureReceiptKeyReady(context)
+    } catch (e: ReceiptKeyException) {
+      reportReceiptKeyFailure(e)
+      return
+    }
     val intent = Intent(context, ExamServerService::class.java).apply {
       action = ExamServerService.ACTION_START
     }
@@ -104,6 +162,11 @@ class ExamServerService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   @Volatile private var httpServer: ExamHttpServer? = null
   @Volatile private var isStartingOrRunning = false
+
+  override fun onCreate() {
+    super.onCreate()
+    HostController.initialize(this)
+  }
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -150,11 +213,23 @@ class ExamServerService : Service() {
     serviceScope.launch {
       try {
         val server = withContext(Dispatchers.IO) {
+          HostController.ensureReceiptKeyReady(this@ExamServerService)
+          val bindHost = lanIp ?: if (BuildConfig.DEBUG) {
+            "0.0.0.0"
+          } else {
+            throw IllegalStateException(
+              "No active local Wi-Fi or Ethernet IPv4 address available; refusing 0.0.0.0 bind in release build.",
+            )
+          }
+          Log.i(
+            TAG,
+            "Selected ExamHttpServer bind host: $bindHost:$port (lanIpDetected=${lanIp != null}, debugWildcardFallback=${lanIp == null})",
+          )
           ExamHttpServer(
             examEngine = HostController.engine,
             isDebugBuild = BuildConfig.DEBUG,
           ).also {
-            it.start(host = "0.0.0.0", port = port)
+            it.start(host = bindHost, port = port)
           }
         }
         if (!isStartingOrRunning) {

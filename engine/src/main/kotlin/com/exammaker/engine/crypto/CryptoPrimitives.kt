@@ -138,6 +138,8 @@ class Ed25519KeyPair private constructor(
   private val privateKey: EdDSAPrivateKey,
   private val publicKey: EdDSAPublicKey,
 ) {
+  fun seedBytesCopy(): ByteArray = privateKey.seed.copyOf()
+
   fun publicKeyBytes(): ByteArray = publicKey.abyte.copyOf()
 
   fun publicKeyBase64Url(): String =
@@ -185,6 +187,75 @@ class Ed25519KeyPair private constructor(
         false
       }
     }
+  }
+}
+
+class ReceiptKeyException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
+/**
+ * Provides the persistent Ed25519 receipt signing key pair.
+ *
+ * Implementations MUST fail closed (throw [ReceiptKeyException]) whenever persisted key material
+ * exists and cannot be loaded or decrypted, or when [allowCreate] is false and no key exists.
+ */
+interface ReceiptKeyProvider {
+  fun getOrCreateKeyPair(allowCreate: Boolean = true): Ed25519KeyPair
+}
+
+/**
+ * Simulated persistent blob storage for JVM tests (survives provider/engine restarts).
+ */
+class InMemoryKeyBlobStore(initialSeed: ByteArray? = null) {
+  private var blob: ByteArray? = initialSeed?.copyOf()
+
+  fun hasBlob(): Boolean = blob != null
+
+  fun readBlob(): ByteArray? = blob?.copyOf()
+
+  fun writeBlob(bytes: ByteArray) {
+    blob = bytes.copyOf()
+  }
+
+  fun corruptForTest() {
+    blob = byteArrayOf(0x01, 0x02, 0x03)
+  }
+}
+
+/**
+ * Pure-JVM in-memory [ReceiptKeyProvider] for engine unit tests and restart simulations.
+ */
+class InMemoryReceiptKeyProvider(
+  private val storage: InMemoryKeyBlobStore = InMemoryKeyBlobStore(),
+  private val secureRandom: SecureRandom = SecureRandom(),
+) : ReceiptKeyProvider {
+  constructor(initialSeed: ByteArray) : this(InMemoryKeyBlobStore(initialSeed))
+
+  @Synchronized
+  override fun getOrCreateKeyPair(allowCreate: Boolean): Ed25519KeyPair {
+    val existing = storage.readBlob()
+    if (existing != null) {
+      if (existing.size != 32) {
+        throw ReceiptKeyException("Stored receipt signing key is corrupt (expected 32 bytes, found ${existing.size}).")
+      }
+      return try {
+        Ed25519KeyPair.fromSeed(existing)
+      } catch (e: Exception) {
+        throw ReceiptKeyException("Failed to decode stored receipt signing key.", e)
+      } finally {
+        existing.fill(0)
+      }
+    }
+    if (!allowCreate) {
+      throw ReceiptKeyException("No receipt signing key exists and key creation is disabled during an active exam.")
+    }
+    val fresh = Ed25519KeyPair.generateRandom(secureRandom)
+    val seed = fresh.seedBytesCopy()
+    try {
+      storage.writeBlob(seed)
+    } finally {
+      seed.fill(0)
+    }
+    return fresh
   }
 }
 

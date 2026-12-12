@@ -1,10 +1,14 @@
 package com.example.host
 
 import com.example.host.server.ExamHttpServer
+import com.example.host.server.MAX_ANSWER_BODY_BYTES
+import com.example.host.server.MAX_STANDARD_JSON_BODY_BYTES
 import com.example.host.server.configureExamMakerRoutes
+import com.example.host.server.readBoundedBodyBytes
+import com.exammaker.engine.EngineException
 import com.exammaker.engine.ExamEngine
 import com.exammaker.engine.crypto.CanonicalJson
-import com.exammaker.engine.crypto.Ed25519KeyPair
+import com.exammaker.engine.crypto.InMemoryReceiptKeyProvider
 import com.exammaker.engine.crypto.Pbkdf2HmacSha256PinHasher
 import com.exammaker.engine.crypto.ReceiptSigner
 import com.exammaker.engine.crypto.TokenGenerator
@@ -41,11 +45,16 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import io.ktor.utils.io.ByteReadChannel
+import kotlinx.coroutines.runBlocking
+import kotlinx.io.Buffer
+import kotlinx.io.Source
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class ExamMakerKtorRoutesTest {
@@ -54,7 +63,7 @@ class ExamMakerKtorRoutesTest {
     val store = InMemoryExamStore()
     val clock = MutableTestClock(1_765_526_000_000L)
     val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = 1_000)
-    val keyPair = Ed25519KeyPair.fromSeed(ByteArray(32) { it.toByte() })
+    val keyProvider = InMemoryReceiptKeyProvider(ByteArray(32) { it.toByte() })
 
     store.saveExamDefinition(
       ExamDefinition(
@@ -118,22 +127,74 @@ class ExamMakerKtorRoutesTest {
       lifecycleEventRepository = store,
       adminCredentialRepository = store,
       pinHasher = pinHasher,
-      receiptKeyPair = keyPair,
+      receiptKeyProvider = keyProvider,
       clock = clock,
     )
     engine.startExam(adminToken)
     return engine to adminToken
   }
 
+  private class Virtual256KbChannel(private val totalBytes: Int) : ByteReadChannel {
+    private val buffer = Buffer()
+    var bytesEmitted = 0
+      private set
+
+    override val closedCause: Throwable? = null
+
+    override val isClosedForRead: Boolean
+      get() = bytesEmitted >= totalBytes && buffer.exhausted()
+
+    @OptIn(io.ktor.utils.io.InternalAPI::class)
+    override val readBuffer: Source
+      get() = buffer
+
+    override suspend fun awaitContent(min: Int): Boolean {
+      while (buffer.size < min && bytesEmitted < totalBytes) {
+        val next = minOf(512, totalBytes - bytesEmitted)
+        buffer.write(ByteArray(next) { 'a'.code.toByte() })
+        bytesEmitted += next
+      }
+      return buffer.size >= min
+    }
+
+    override fun cancel(cause: Throwable?) = Unit
+  }
+
   @Test(expected = IllegalStateException::class)
   fun `release mode refuses to start plain HTTP server`() {
     val logs = mutableListOf<String>()
     val (engine, _) = setupEngine(logs)
-    ExamHttpServer(examEngine = engine, isDebugBuild = false).start(port = 0)
+    ExamHttpServer(examEngine = engine, isDebugBuild = false).start(host = "127.0.0.1", port = 0)
   }
 
   @Test
-  fun `debug ExamHttpServer starts over CIO, serves hello and login, and stops gracefully`() {
+  fun `readBoundedBodyBytes aborts early on oversize Content-Length and chunked stream`() = runBlocking {
+    val headerStream = Virtual256KbChannel(256 * 1024)
+    try {
+      readBoundedBodyBytes(headerStream, contentLengthHeader = 256L * 1024L, maxBytes = MAX_ANSWER_BODY_BYTES)
+      fail("Expected 413 PAYLOAD_TOO_LARGE from Content-Length")
+    } catch (e: EngineException) {
+      assertEquals(413, e.httpStatus)
+      assertEquals(ErrorCode.PAYLOAD_TOO_LARGE, e.error.code)
+      assertEquals(0, headerStream.bytesEmitted)
+    }
+
+    val chunkedStream = Virtual256KbChannel(256 * 1024)
+    try {
+      readBoundedBodyBytes(chunkedStream, contentLengthHeader = null, maxBytes = MAX_ANSWER_BODY_BYTES)
+      fail("Expected 413 PAYLOAD_TOO_LARGE from chunked stream")
+    } catch (e: EngineException) {
+      assertEquals(413, e.httpStatus)
+      assertEquals(ErrorCode.PAYLOAD_TOO_LARGE, e.error.code)
+      assertTrue(
+        "Stream must stop far before buffering 256 KB; emitted=${chunkedStream.bytesEmitted}",
+        chunkedStream.bytesEmitted <= MAX_ANSWER_BODY_BYTES + 1024,
+      )
+    }
+  }
+
+  @Test
+  fun `debug ExamHttpServer rejects chunked oversize bodies and serves valid requests`() {
     val logs = mutableListOf<String>()
     val (engine, _) = setupEngine(logs)
     val port = java.net.ServerSocket(0).use { it.localPort }
@@ -154,6 +215,23 @@ class ExamMakerKtorRoutesTest {
       conn.disconnect()
       assertTrue(body.contains("\"apiVersion\":1"))
 
+      // Chunked > 4 KB on /v1/login -> 413 PAYLOAD_TOO_LARGE without Content-Length
+      val chunkedLogin = (java.net.URL("http://127.0.0.1:$port/v1/login").openConnection() as java.net.HttpURLConnection).apply {
+        requestMethod = "POST"
+        doOutput = true
+        setChunkedStreamingMode(256)
+        setRequestProperty("Content-Type", "application/json")
+        connectTimeout = 3000
+        readTimeout = 3000
+      }
+      val oversizeLoginJson = """{"joinCode":"K7M2QX","studentId":"S1001","pin":"${"1".repeat(MAX_STANDARD_JSON_BODY_BYTES + 100)}","clientApiVersion":1}"""
+      chunkedLogin.outputStream.use { it.write(oversizeLoginJson.toByteArray()) }
+      assertEquals(413, chunkedLogin.responseCode)
+      val chunkedErr = chunkedLogin.errorStream.bufferedReader().use { it.readText() }
+      chunkedLogin.disconnect()
+      assertTrue(chunkedErr.contains("PAYLOAD_TOO_LARGE"))
+
+      // Normal login
       val loginConn = (java.net.URL("http://127.0.0.1:$port/v1/login").openConnection() as java.net.HttpURLConnection).apply {
         requestMethod = "POST"
         doOutput = true
@@ -168,6 +246,24 @@ class ExamMakerKtorRoutesTest {
       val loginBody = loginConn.inputStream.bufferedReader().use { it.readText() }
       loginConn.disconnect()
       assertTrue(loginBody.contains("\"sessionToken\""))
+      val sessionToken = CanonicalJson.wireJson.decodeFromString(LoginResponse.serializer(), loginBody).sessionToken
+
+      // Chunked > 8 KB on /v1/answers -> 413 PAYLOAD_TOO_LARGE
+      val chunkedAnswers = (java.net.URL("http://127.0.0.1:$port/v1/answers").openConnection() as java.net.HttpURLConnection).apply {
+        requestMethod = "POST"
+        doOutput = true
+        setChunkedStreamingMode(256)
+        setRequestProperty("Content-Type", "application/json")
+        setRequestProperty("Authorization", "Bearer $sessionToken")
+        connectTimeout = 3000
+        readTimeout = 3000
+      }
+      val oversizeAnswersJson = """{"events":[{"eventId":"e-chunked","examId":"exam_math_q1","sessionId":"s","questionId":"q1","sequenceNumber":1,"clientTimestampMs":1,"schemaVersion":1,"payload":{"type":"SHORT_ANSWER","text":"${"z".repeat(MAX_ANSWER_BODY_BYTES + 500)}"}}]}"""
+      chunkedAnswers.outputStream.use { it.write(oversizeAnswersJson.toByteArray()) }
+      assertEquals(413, chunkedAnswers.responseCode)
+      val chunkedAnsErr = chunkedAnswers.errorStream.bufferedReader().use { it.readText() }
+      chunkedAnswers.disconnect()
+      assertTrue(chunkedAnsErr.contains("PAYLOAD_TOO_LARGE"))
     } finally {
       server.stopGracefully()
     }
@@ -308,5 +404,97 @@ class ExamMakerKtorRoutesTest {
     assertFalse(joinedLogs.contains("193847"))
     assertFalse(joinedLogs.contains(login.sessionToken))
     assertFalse(joinedLogs.contains(login2.sessionToken))
+  }
+
+  @Test
+  fun `exact byte limits are accepted, standard JSON routes reject above 4 KB, and wrong token returns 403 FORBIDDEN`() = testApplication {
+    val logs = mutableListOf<String>()
+    val (engine, adminToken) = setupEngine(logs)
+    application {
+      configureExamMakerRoutes(engine) { logs.add(it) }
+    }
+
+    // Wrong token type on student endpoint -> 403 FORBIDDEN
+    val forbiddenResp = client.get("/v1/exam") {
+      header(HttpHeaders.Authorization, "Bearer $adminToken")
+    }
+    assertEquals(HttpStatusCode.Forbidden, forbiddenResp.status)
+    val forbiddenErr = CanonicalJson.wireJson.decodeFromString(ErrorResponse.serializer(), forbiddenResp.bodyAsText())
+    assertEquals(ErrorCode.FORBIDDEN, forbiddenErr.code)
+
+    // Exact 4096 bytes on /v1/login -> 200 OK
+    val baseLogin = """{"joinCode":"K7M2QX","studentId":"S1001","pin":"482915","clientApiVersion":1}"""
+    val exact4KbLogin = baseLogin + " ".repeat(MAX_STANDARD_JSON_BODY_BYTES - baseLogin.length)
+    assertEquals(MAX_STANDARD_JSON_BODY_BYTES, exact4KbLogin.toByteArray(Charsets.UTF_8).size)
+    val okLogin = client.post("/v1/login") {
+      contentType(ContentType.Application.Json)
+      setBody(exact4KbLogin)
+    }
+    assertEquals(HttpStatusCode.OK, okLogin.status)
+    val login = CanonicalJson.wireJson.decodeFromString(LoginResponse.serializer(), okLogin.bodyAsText())
+    val bearer = "Bearer ${login.sessionToken}"
+    assertEquals(
+      HttpStatusCode.OK,
+      client.post("/v1/session/confirm") { header(HttpHeaders.Authorization, bearer) }.status,
+    )
+
+    // 4097 bytes on /v1/login -> 413 PAYLOAD_TOO_LARGE
+    val over4KbLogin = baseLogin + " ".repeat(MAX_STANDARD_JSON_BODY_BYTES + 1 - baseLogin.length)
+    val rejectLogin = client.post("/v1/login") {
+      contentType(ContentType.Application.Json)
+      setBody(over4KbLogin)
+    }
+    assertEquals(HttpStatusCode.PayloadTooLarge, rejectLogin.status)
+    assertEquals(
+      ErrorCode.PAYLOAD_TOO_LARGE,
+      CanonicalJson.wireJson.decodeFromString(ErrorResponse.serializer(), rejectLogin.bodyAsText()).code,
+    )
+
+    // > 4 KB on /v1/heartbeat, /v1/submission, /v1/lifecycle-events -> 413 PAYLOAD_TOO_LARGE
+    val bigStandardPadding = " ".repeat(MAX_STANDARD_JSON_BODY_BYTES + 20)
+    listOf(
+      "/v1/heartbeat" to """{"sessionId":"${login.sessionId}","lastKnownSequence":0}$bigStandardPadding""",
+      "/v1/submission" to """{"sessionId":"${login.sessionId}","idempotencyKey":"k"}$bigStandardPadding""",
+      "/v1/lifecycle-events" to """{"events":[{"eventId":"e","type":"APP_BACKGROUNDED","clientTimestampMs":1}]}$bigStandardPadding""",
+    ).forEach { (path, body) ->
+      val resp = client.post(path) {
+        header(HttpHeaders.Authorization, bearer)
+        contentType(ContentType.Application.Json)
+        setBody(body)
+      }
+      assertEquals("Expected 413 on $path", HttpStatusCode.PayloadTooLarge, resp.status)
+      assertEquals(
+        ErrorCode.PAYLOAD_TOO_LARGE,
+        CanonicalJson.wireJson.decodeFromString(ErrorResponse.serializer(), resp.bodyAsText()).code,
+      )
+    }
+
+    // Exact 8192 bytes on /v1/answers -> 200 OK
+    val baseAnswer = """{"events":[{"eventId":"exact-8k-1","examId":"exam_math_q1","sessionId":"${login.sessionId}","questionId":"q1","sequenceNumber":1,"clientTimestampMs":1,"schemaVersion":1,"payload":{"type":"SINGLE_CHOICE","selected":"b"}}]}"""
+    val exact8KbAnswer = baseAnswer + " ".repeat(MAX_ANSWER_BODY_BYTES - baseAnswer.length)
+    assertEquals(MAX_ANSWER_BODY_BYTES, exact8KbAnswer.toByteArray(Charsets.UTF_8).size)
+    val okAns = client.post("/v1/answers") {
+      header(HttpHeaders.Authorization, bearer)
+      contentType(ContentType.Application.Json)
+      setBody(exact8KbAnswer)
+    }
+    assertEquals(HttpStatusCode.OK, okAns.status)
+    assertEquals(
+      AnswerAckStatus.ACCEPTED,
+      CanonicalJson.wireJson.decodeFromString(AnswerBatchResponse.serializer(), okAns.bodyAsText()).acks.single().status,
+    )
+
+    // 8193 bytes on /v1/answers -> 413 PAYLOAD_TOO_LARGE
+    val over8KbAnswer = baseAnswer + " ".repeat(MAX_ANSWER_BODY_BYTES + 1 - baseAnswer.length)
+    val rejectAns = client.post("/v1/answers") {
+      header(HttpHeaders.Authorization, bearer)
+      contentType(ContentType.Application.Json)
+      setBody(over8KbAnswer)
+    }
+    assertEquals(HttpStatusCode.PayloadTooLarge, rejectAns.status)
+    assertEquals(
+      ErrorCode.PAYLOAD_TOO_LARGE,
+      CanonicalJson.wireJson.decodeFromString(ErrorResponse.serializer(), rejectAns.bodyAsText()).code,
+    )
   }
 }

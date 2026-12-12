@@ -167,6 +167,7 @@ enum class AnswerAckStatus {
 data class AnswerAck(
   val eventId: String,
   val status: AnswerAckStatus,
+  val originalStatus: AnswerAckStatus? = null,
   val expectedSequence: Int? = null,
   val reason: String? = null,
 )
@@ -253,6 +254,7 @@ data class LifecycleBatchRequest(
 @Serializable
 enum class ErrorCode {
   INVALID_CREDENTIALS,
+  FORBIDDEN,
   ACCOUNT_LOCKED,
   SESSION_EXISTS,
   RATE_LIMITED,

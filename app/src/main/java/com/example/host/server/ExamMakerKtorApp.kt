@@ -15,23 +15,93 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.origin
 import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.request.contentLength
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
-import io.ktor.server.request.receive
-import io.ktor.server.request.receiveText
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readAvailable
+import java.io.ByteArrayOutputStream
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
+
+const val MAX_ANSWER_BODY_BYTES = 8 * 1024
+const val MAX_STANDARD_JSON_BODY_BYTES = 4 * 1024
+
+private fun payloadTooLargeException(maxBytes: Int): EngineException =
+  EngineException(
+    httpStatus = 413,
+    error = ErrorResponse(
+      code = ErrorCode.PAYLOAD_TOO_LARGE,
+      message = "Request body exceeds $maxBytes bytes limit.",
+      retryable = false,
+    ),
+  )
+
+/**
+ * Reads an HTTP body safely up to [maxBytes] bytes.
+ *
+ * 1. If [contentLengthHeader] exceeds [maxBytes], fails immediately with 413 PAYLOAD_TOO_LARGE
+ *    before pulling any bytes from [channel].
+ * 2. For chunked or unknown-length bodies, reads at most [maxBytes] + 1 bytes from [channel]
+ *    and aborts immediately with 413 PAYLOAD_TOO_LARGE without buffering the rest of the stream.
+ */
+suspend fun readBoundedBodyBytes(
+  channel: ByteReadChannel,
+  contentLengthHeader: Long?,
+  maxBytes: Int,
+): ByteArray {
+  if (contentLengthHeader != null && contentLengthHeader > maxBytes.toLong()) {
+    throw payloadTooLargeException(maxBytes)
+  }
+  val scratch = ByteArray(minOf(4096, maxBytes + 1))
+  val output = ByteArrayOutputStream(minOf(maxBytes, 1024))
+  var totalRead = 0
+  while (true) {
+    val remainingBudget = (maxBytes + 1) - totalRead
+    if (remainingBudget <= 0) {
+      throw payloadTooLargeException(maxBytes)
+    }
+    val toRead = minOf(scratch.size, remainingBudget)
+    val read = channel.readAvailable(scratch, 0, toRead)
+    if (read < 0) break
+    if (read == 0) continue
+    totalRead += read
+    if (totalRead > maxBytes) {
+      throw payloadTooLargeException(maxBytes)
+    }
+    output.write(scratch, 0, read)
+  }
+  return output.toByteArray()
+}
+
+private suspend fun <T> readBoundedJson(
+  call: ApplicationCall,
+  serializer: KSerializer<T>,
+  maxBytes: Int,
+): Pair<T, Int> {
+  val rawBytes = readBoundedBodyBytes(
+    channel = call.receiveChannel(),
+    contentLengthHeader = call.request.contentLength(),
+    maxBytes = maxBytes,
+  )
+  val rawText = rawBytes.toString(Charsets.UTF_8)
+  val decoded = CanonicalJson.wireJson.decodeFromString(serializer, rawText)
+  return decoded to rawBytes.size
+}
 
 /**
  * Configures the OpenAPI `api/openapi.yaml` student routes on Ktor.
@@ -94,7 +164,7 @@ fun Application.configureExamMakerRoutes(
 
     post("/v1/login") {
       val clientKey = call.request.origin.remoteHost
-      val body = call.receive<LoginRequest>()
+      val (body, _) = readBoundedJson(call, LoginRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
       call.respond(HttpStatusCode.OK, engine.login(body, clientKey))
     }
 
@@ -132,21 +202,19 @@ fun Application.configureExamMakerRoutes(
 
     post("/v1/answers") {
       val auth = call.request.headers[HttpHeaders.Authorization]
-      val rawText = call.receiveText()
-      val rawBytes = rawText.toByteArray(Charsets.UTF_8).size
-      val batch = CanonicalJson.wireJson.decodeFromString(AnswerBatchRequest.serializer(), rawText)
+      val (batch, rawBytes) = readBoundedJson(call, AnswerBatchRequest.serializer(), MAX_ANSWER_BODY_BYTES)
       call.respond(HttpStatusCode.OK, engine.submitAnswers(auth, rawBytes, batch))
     }
 
     post("/v1/heartbeat") {
       val auth = call.request.headers[HttpHeaders.Authorization]
-      val body = call.receive<HeartbeatRequest>()
+      val (body, _) = readBoundedJson(call, HeartbeatRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
       call.respond(HttpStatusCode.OK, engine.heartbeat(auth, body))
     }
 
     post("/v1/submission") {
       val auth = call.request.headers[HttpHeaders.Authorization]
-      val body = call.receive<SubmissionRequest>()
+      val (body, _) = readBoundedJson(call, SubmissionRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
       call.respond(HttpStatusCode.OK, engine.submitExam(auth, body))
     }
 
@@ -157,7 +225,7 @@ fun Application.configureExamMakerRoutes(
 
     post("/v1/lifecycle-events") {
       val auth = call.request.headers[HttpHeaders.Authorization]
-      val body = call.receive<LifecycleBatchRequest>()
+      val (body, _) = readBoundedJson(call, LifecycleBatchRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
       engine.recordLifecycleEvents(auth, body)
       call.respond(HttpStatusCode.Accepted)
     }

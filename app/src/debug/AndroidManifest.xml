@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Applied ONLY to debug builds; release builds use main manifest (cleartext blocked by default on API 28+). -->
+    <application android:networkSecurityConfig="@xml/network_security_config" />
+</manifest>

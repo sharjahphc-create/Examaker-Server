@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.host.service.HostController
 import com.example.host.ui.HostStatusScreen
 import com.example.host.ui.HostViewModel
 import com.example.ui.theme.ExamMakerHostTheme
@@ -24,6 +25,7 @@ import com.example.ui.theme.ExamMakerHostTheme
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    HostController.initialize(this)
     enableEdgeToEdge()
     setContent {
       ExamMakerHostTheme {

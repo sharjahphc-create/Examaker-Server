@@ -42,6 +42,7 @@ interface SessionRepository {
 interface AnswerRepository {
   fun findEvent(sessionId: String, eventId: String): CommittedAnswerEvent?
   fun saveEventAndAcceptedAnswer(event: CommittedAnswerEvent)
+  fun saveRejectedEvent(event: CommittedAnswerEvent)
   fun getAcceptedAnswers(examId: String, studentId: String): List<AcceptedAnswer>
   fun getAnswerHistory(examId: String, studentId: String): List<CommittedAnswerEvent>
 }

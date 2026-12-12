@@ -106,6 +106,8 @@ data class CommittedAnswerEvent(
   val serverTimestampMs: Long,
   val schemaVersion: Int,
   val payload: AnswerPayload,
+  val status: AnswerAckStatus = AnswerAckStatus.ACCEPTED,
+  val rejectionReason: String? = null,
 )
 
 data class SubmissionRecord(
@@ -176,4 +178,17 @@ data class AdminTokenRecord(
   val adminId: String,
   val expiresAtMs: Long,
   val revoked: Boolean = false,
+)
+
+enum class RosterStudentStatus {
+  NOT_LOGGED_IN,
+  LOGGED_IN,
+  SUBMITTED,
+  SERVER_FINALIZED,
+}
+
+data class RosterStudentStatusEntry(
+  val studentId: String,
+  val displayName: String,
+  val status: RosterStudentStatus,
 )

@@ -1,65 +1,75 @@
 # ExamMaker Android Server Host — Questions & Open Decisions
 
-This file records gaps, contradictions, and open decisions found during Milestone S0–S2. Nothing here is guessed silently.
+This file records repository gaps, decided choices, and open items across Milestones S0–S2 and the Fix & Hardening milestone. Nothing here is guessed silently.
 
 ---
 
-## 1. Repository / Workspace Gaps Found in S0
+## 1. Repository / Workspace Items
 
-1. **Existing student client and Git metadata not present in workspace**
-   - This AI Studio workspace started from a single-module `:app` template (`com.example`, `Greeting("Android")`).
-   - `.git`, `.github/workflows/`, `api/openapi.yaml`, `handover.md`, and the student client source files referenced in the prompt (`https://github.com/sharjahphc-create/examaker`) were not present on disk in this container.
-   - Four reference files were provided as attachments in `public/assets/aistudio/`: `handover_android_server_12ec571c.md`, `handover_android_5e0fa4f9.md`, `openapi_7ea9c8ed.yaml`, and `DECISIONS_a06798de.md`.
-   - **Action needed:** When integrating into the real `examaker` GitHub repository, keep the student client and server host as separate apps/modules (do not add `INTERNET` or Ktor dependencies to the student client) and update the existing GitHub Actions workflow to run `:engine:test` alongside `:app:testDebugUnitTest`.
+1. **Existing student client and Git history not present in workspace**
+   - This AI Studio workspace began from an Android `:app` template rather than a git clone containing the existing student client.
+   - Attached reference files in `public/assets/aistudio/` (`handover_android_server_12ec571c.md`, `handover_android_5e0fa4f9.md`, `openapi_7ea9c8ed.yaml`, `DECISIONS_a06798de.md`) were used as design inputs, and `/api/openapi.yaml` (`0.2.0-draft`) was created as the working copy of the student contract.
+   - **Action needed:** Keep the student client and server host as separate apps/modules when integrating in the GitHub repository (do not add `INTERNET` or Ktor dependencies to the student client), and apply the contract `0.2.0-draft` client updates listed in `STATUS.md`.
 
 2. **Missing `handover.md` (main shared handover)**
-   - Referenced by both `handover_android_server.md` and `DECISIONS.md`, but not attached in this workspace.
-   - We followed `openapi_7ea9c8ed.yaml`, `DECISIONS_a06798de.md`, and the Android handover attachments. Please attach `handover.md` before Milestone S3 so any shared rules in Sections 6, 8, 9, and 14 can be cross-checked directly.
+   - Referenced by `handover_android_server.md` and `DECISIONS.md`, not attached in this workspace. Please attach before Milestone S3 so shared rules in Sections 6, 8, 9, and 14 can be cross-checked directly.
 
-3. **Separate Gradle module `:engine`**
-   - Unlike the handover's caveat (which anticipated AI Studio might block new Gradle modules), adding a pure Kotlin/JVM `:engine` module succeeded cleanly (`org.jetbrains.kotlin.jvm` + `org.jetbrains.kotlin.plugin.serialization`). `:engine` has zero Android plugins or imports.
+3. **Separate Gradle module `:engine` — Decided**
+   - Implemented as a pure Kotlin/JVM Gradle module (`:engine`) with zero Android imports.
 
 ---
 
-## 2. Open Contract & Engine Decisions
+## 2. Contract & Engine Decisions (`0.2.0-draft` + Fix & Hardening)
 
-4. **Late-answer rule (`LATE_REJECTED`) — undecided**
-   - `api/openapi.yaml` (`x-open-questions`) notes that the post-deadline rule (grace window vs strict reject) is undecided.
-   - Implemented behind `LateAnswerPolicy` in `:engine`. Default is `RejectAfterDeadlinePolicy`, which returns `AnswerAckStatus.LATE_REJECTED` for events arriving after `studentDeadlineMs` without advancing `lastAcceptedSequence`.
-   - **Question:** If an answer is `LATE_REJECTED`, should the student's client stop retrying that event, and should later events in the same batch remain blocked at that sequence number?
+4. **Late-answer rule (`LATE_REJECTED`) — Decided (`0.2.0-draft` / Fix 1)**
+   - **Decided:** Default remains strict rejection after `studentDeadlineMs` via `LateAnswerPolicy` (`RejectAfterDeadlinePolicy` returning `AnswerAckStatus.LATE_REJECTED`).
+   - Terminal rejections at the expected sequence (including `LATE_REJECTED`, unknown question, and invalid answer payload) now record the outcome in the event log, advance `lastAcceptedSequence`, and never update `acceptedAnswers`, preventing sequence stalls.
+   - `api/openapi.yaml` (`0.2.0-draft`) documents that clients must **stop retrying** `ACCEPTED`, `REJECTED`, `LATE_REJECTED`, and `DUPLICATE`, and resend only after `SEQUENCE_GAP` from `expectedSequence`.
 
-5. **Stale unknown `eventId` (`sequenceNumber < expectedSequence`)**
-   - `api/openapi.yaml` defines `ACCEPTED`, `DUPLICATE`, `SEQUENCE_GAP`, `REJECTED`, and `LATE_REJECTED`.
-   - For an unknown `eventId` with `sequenceNumber < lastAcceptedSequence + 1`, the engine currently returns `REJECTED` (`"Stale sequence number"`). Please confirm if a different status/reason is preferred.
+5. **Sequence rules, metadata bugs, and duplicate outcomes — Decided (`0.2.0-draft` / Fix 1)**
+   - **Decided:** Events with invalid metadata (blank `eventId`, `sequenceNumber < 1`, `schemaVersion < 1`) or `examId`/`sessionId` mismatches are client bugs and return `REJECTED` without consuming a sequence number.
+   - Previously processed `eventId`s return `status = DUPLICATE` with `originalStatus` set to the stored outcome (`ACCEPTED`, `REJECTED`, or `LATE_REJECTED`).
+   - Stale unknown events (`sequenceNumber < expectedSequence`) and invalid in-sequence payloads consume sequence cleanly if sequence matches or reject without altering accepted answers.
 
-6. **HTTP status code for `ACCOUNT_LOCKED` and wrong token type**
-   - `api/openapi.yaml` documents `ACCOUNT_LOCKED` under `'401'` (`InvalidCredentials`), so `/v1/login` returns `401` with `code = ACCOUNT_LOCKED` (with `retryAfterMs` when time-locked, or `retryable = false` when locked by `"Not me"`).
-   - Wrong token type (student token on admin functions, or admin token on student routes) returns `403` with `code = INVALID_CREDENTIALS` because `ErrorCode` does not define a separate `FORBIDDEN` enum value. Consider adding `FORBIDDEN` to `api/openapi.yaml` in a reviewed contract edit.
+6. **Wrong token type & lockout / login hardening — Decided (`0.2.0-draft` / Fix 5)**
+   - **Decided:** Wrong token type (student token on admin functions, or admin token on student routes) returns HTTP `403` with `ErrorCode.FORBIDDEN` (added to `api/openapi.yaml` `0.2.0-draft`) instead of `INVALID_CREDENTIALS`.
+   - `ACCOUNT_LOCKED` remains HTTP `401` (`retryAfterMs` when time-locked, `retryable = false` when locked via `"Not me"`).
+   - Login hardening: constant-time `joinCode` comparison, dummy PBKDF2 verification on unknown `studentId` or wrong `joinCode` (equalizing failure timing), per-client failed-login limiter (`maxFailedLoginsPerClientPerMinute = 10`, across all student IDs), and per-student lockout (`5` failures -> `5` min lockout) raising a `TeacherAlert` naming both `studentId` and remote client address.
 
-7. **POST `/v1/submission` when already submitted or after `ENDED`**
-   - Per `api/openapi.yaml`, `POST /v1/submission` is idempotent by `idempotencyKey`. Currently, at most one submission record is committed per `(examId, studentId)`, and repeated or concurrent calls return that same signed receipt (preventing duplicate receipts).
-   - When the exam is `ENDED`, unsubmitted students are finalized by the server (`serverFinalized = true`), and `GET /v1/submission` returns that receipt. New `POST /v1/submission` attempts when no prior submission exists return `409 EXAM_ENDED`.
+7. **End-of-exam finalization (`endExam`) — Decided (Fix 2)**
+   - **Decided:** `endExam` finalizes **only** students whose session has `identityConfirmed = true` and no submission yet (`serverFinalized = true`).
+   - Absent students (never logged in) and unconfirmed students (`identityConfirmed = false`) receive NO submission (`GET /v1/submission` returns `NOT_SUBMITTED`; `POST /v1/submission` returns `409 EXAM_ENDED`).
+   - Added admin-only `getRosterStatuses(adminToken)` returning `NOT_LOGGED_IN`, `LOGGED_IN`, `SUBMITTED`, or `SERVER_FINALIZED`. Student tokens are rejected with `403 FORBIDDEN`.
 
-8. **Limits (`api/openapi.yaml` `x-open-questions`)**
-   - Provisional defaults used in `EngineSecurityConfig`: max 50 events/batch, max 8 KB answer request body (`413 PAYLOAD_TOO_LARGE`), max 5,000 chars for `SHORT_ANSWER`, max 5 failed PIN attempts before 5-minute lockout, 30 s heartbeat disconnect threshold. Confirm final values before S6/S7.
+8. **Request & security limits — Decided defaults (`0.2.0-draft` / Fix 4 & Fix 5)**
+   - **Decided:** `POST /v1/answers` enforces `8192` bytes (8 KB) and all other JSON POST routes (`/v1/login`, `/v1/heartbeat`, `/v1/submission`, `/v1/lifecycle-events`) enforce `4096` bytes (4 KB) **before** reading/buffering the stream (checking `Content-Length` upfront and aborting chunked streams at `limit + 1` bytes with `413 PAYLOAD_TOO_LARGE`).
+   - Other defaults in `EngineSecurityConfig`: `50` events/batch, `5,000` chars `SHORT_ANSWER`, `5` failed logins -> `5` min lockout, `10` failed logins/min per client IP, `30 s` heartbeat threshold. Tune before S7 if needed.
 
-9. **Ed25519 library & minimum Android API level**
-   - JDK `Signature.getInstance("Ed25519")` requires Java 15+ and Android API 33+ (built-in Conscrypt); it is **not** available on `minSdk 24`.
-   - `:engine` uses **`net.i2p.crypto:eddsa:0.3.0`** (pure Java, ~110 KB, zero transitive dependencies, zero Android imports). It works identically on JVM 11+ and Android API 24+, and passed the exact `x-test-vectors.receiptSignature` test vector.
-   - Similarly, `SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")` requires Android API 26+, so `Pbkdf2HmacSha256PinHasher` implements RFC 2898 PBKDF2-HMAC-SHA256 directly over `javax.crypto.Mac("HmacSHA256")` (available on API 1+ and JVM 11+).
+9. **Ed25519 library & Android API 24 compatibility — Decided (pre-release review required)**
+   - **Decided:** Keep `net.i2p.crypto:eddsa:0.3.0` in `:engine` for S2–S6 (works on JVM 11+ and Android API 24+; JDK `Signature.getInstance("Ed25519")` requires API 33+).
+   - **Pre-release security action:** Because `net.i2p.crypto:eddsa:0.3.0` is an older, unmaintained library, review replacing or wrapping it with a maintained provider (for example BouncyCastle `bcprov` or platform-guarded API 33+ Ed25519) before any production release.
+   - `Pbkdf2HmacSha256PinHasher` continues using `javax.crypto.Mac("HmacSHA256")` (API 1+ / JVM 11+).
 
-10. **PBKDF2 iteration count for 200-student login burst**
-    - Measured on container JVM (`20,000` iterations): **1,268.84 ms total (6.34 ms/login)** sequentially.
-    - Real Android phone CPUs (especially budget classroom devices) will be slower. Confirm target host device models and benchmark on-device in S7 before locking the production iteration count.
+10. **PBKDF2 iteration count — Decided baseline (`20,000`), benchmark on real devices in S7**
+    - Measured on container JVM (`20,000` iterations): `1,268.84 ms` for 200 logins (`6.34 ms/login`). Keep `20,000` until benchmarked on target budget Android host hardware in Milestone S7.
 
-11. **Ktor server engine & TLS (Milestone S3)**
-    - S2 uses **Ktor 3.1.2 CIO** (pure Kotlin coroutines, lightweight, runs on Android API 24+ and JVM `testApplication`).
-    - **Important for S3:** Verify whether Ktor CIO server supports TLS (`sslConnector`) cleanly on Android API 24+, or switch to a Ktor engine / TLS termination approach that supports TLS 1.2+ and SPKI pinning on target Android devices.
+11. **Ktor CIO & TLS (Milestone S3) — Open for S3**
+    - S2 continues using Ktor `3.1.2` CIO (direct `CIO.create(...)` + `Application`, avoiding `EmbeddedServer` `WatchService` leak). Verify Ktor CIO TLS 1.2+ and SPKI pinning on Android API 24+ during S3.
 
-12. **Foreground service type (`specialUse`) & distribution channel**
-    - `ExamServerService` declares `android:foregroundServiceType="specialUse"` with `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`. Unlike `dataSync` (which Android 15+ limits to 6 hours per 24h) and `shortService` (~3 min), `specialUse` has no runtime timeout for multi-hour proctored exams.
-    - If distributed on Google Play, `specialUse` requires Play Console review justification. Confirm intended distribution channel (Play Store vs direct APK / MDM).
+12. **Foreground service type (`specialUse`) — Decided**
+    - **Decided:** Keep `android:foregroundServiceType="specialUse"` with `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` for multi-hour exams. Confirm Play Console justification vs direct/MDM distribution before publishing.
 
-13. **AI Studio template plugins kept in `app/build.gradle.kts`**
-    - Unused Firebase/Retrofit/Room/Moshi runtime dependencies were commented out to reduce APK size and stay offline-capable.
-    - The template `google-services` / `secrets` plugins and `signingConfigs` were kept intact so AI Studio builds and `MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API` platform metadata remain valid. When extracting into the dedicated server app repo on GitHub, remove unused template plugins.
+13. **Build plugins, toolchain, and `metadata.json` — Decided**
+    - **Unused Gradle plugins removed:** Removed `secrets` and `google-services` plugins from `build.gradle.kts` and `app/build.gradle.kts`; verified `compile_applet`, unit tests, and `:app:assembleDebug` succeed. (Kept `signingConfigs` in `app/build.gradle.kts` untouched as required by AI Studio.)
+    - **Platform metadata (`metadata.json`):** Kept `"majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]` in `metadata.json` because AI Studio's environment constraints explicitly forbid removing that platform metadata field; the app itself has zero Gemini/Firebase code, plugins, or dependencies.
+    - **Java toolchain / CI choice:** Kept `:engine` on `jvmToolchain(11)` while running `.github/workflows/build.yml` on Temurin JDK 21 with `settings.gradle.kts`'s existing `foojay-resolver-convention` (`1.0.0`). This lets AGP 9.1.1 / Compose run on JDK 21 while Gradle resolves JDK 11 cleanly for `:engine`.
+
+---
+
+## 3. Summary of `api/openapi.yaml` (`0.2.0-draft`) Edits
+
+1. Top `# Changelog (0.2.0-draft)` comment and `info.version: 0.2.0-draft`.
+2. `AnswerBatchResponse.lastAcceptedSequence`: documented as highest sequence number consumed (accepted OR terminally rejected).
+3. `AnswerAck.originalStatus`: optional enum `[ACCEPTED, DUPLICATE, SEQUENCE_GAP, REJECTED, LATE_REJECTED]` returned when `status == DUPLICATE`.
+4. `AnswerAck.status`: documented stop-retry rule (`ACCEPTED`, `REJECTED`, `LATE_REJECTED`, `DUPLICATE` stop retrying; resend only after `SEQUENCE_GAP` from `expectedSequence`).
+5. `Error.code`: added `FORBIDDEN` (HTTP `403`, wrong token type) and updated `responses.Forbidden` example.

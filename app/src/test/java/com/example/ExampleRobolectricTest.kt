@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.security.NetworkSecurityPolicy
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -13,8 +14,11 @@ import com.example.host.service.HostRuntimeState
 import com.example.host.ui.HostStatusScreen
 import com.example.host.ui.HostUiState
 import com.example.ui.theme.ExamMakerHostTheme
+import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -43,6 +47,27 @@ class ExampleRobolectricTest {
       ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
       serviceInfo.foregroundServiceType,
     )
+  }
+
+  @Test
+  fun `main AndroidManifest has no cleartext flags and debug build uses debug networkSecurityConfig`() {
+    val mainManifestFile = listOf(
+      File("src/main/AndroidManifest.xml"),
+      File("app/src/main/AndroidManifest.xml"),
+    ).first { it.exists() }
+    val mainManifestXml = mainManifestFile.readText()
+    assertFalse("Main manifest must not declare usesCleartextTraffic", mainManifestXml.contains("usesCleartextTraffic"))
+    assertFalse("Main manifest must not declare networkSecurityConfig", mainManifestXml.contains("networkSecurityConfig"))
+
+    val debugConfigFile = listOf(
+      File("src/debug/res/xml/network_security_config.xml"),
+      File("app/src/debug/res/xml/network_security_config.xml"),
+    ).firstOrNull { it.exists() }
+    assertNotNull("Debug network_security_config.xml must exist in src/debug", debugConfigFile)
+
+    if (BuildConfig.DEBUG) {
+      assertTrue(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted)
+    }
   }
 
   @Test

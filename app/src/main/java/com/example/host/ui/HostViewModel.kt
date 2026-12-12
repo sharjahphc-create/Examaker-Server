@@ -58,6 +58,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   )
 
   init {
+    HostController.initialize(application)
     viewModelScope.launch {
       while (isActive) {
         nowTickMs.value = System.currentTimeMillis()
@@ -86,9 +87,10 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     if (current.runtimeState != HostRuntimeState.RUNNING) return
     viewModelScope.launch {
       isProbingHello.value = true
+      val targetHost = current.address ?: "127.0.0.1"
       val result = withContext(Dispatchers.IO) {
         try {
-          val url = URL("http://127.0.0.1:${current.port}/v1/hello")
+          val url = URL("http://$targetHost:${current.port}/v1/hello")
           val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 1500
@@ -97,9 +99,9 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
           val code = conn.responseCode
           val body = conn.inputStream.bufferedReader().use { it.readText() }
           conn.disconnect()
-          "HTTP $code: $body"
+          "HTTP $code ($targetHost): $body"
         } catch (e: Exception) {
-          "Probe failed: ${e.message ?: e.javaClass.simpleName}"
+          "Probe failed ($targetHost): ${e.message ?: e.javaClass.simpleName}"
         }
       }
       helloProbeResult.value = result

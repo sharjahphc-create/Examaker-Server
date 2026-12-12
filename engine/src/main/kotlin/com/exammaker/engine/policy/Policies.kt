@@ -58,13 +58,31 @@ class SlidingWindowRateLimiter(
 ) {
   private val buckets = ConcurrentHashMap<String, ArrayDeque<Long>>()
 
+  fun checkAllowed(key: String, nowMs: Long): RateLimitDecision {
+    val queue = buckets.computeIfAbsent(key) { ArrayDeque() }
+    synchronized(queue) {
+      pruneExpired(queue, nowMs)
+      if (queue.size >= maxRequests) {
+        val oldest = queue.first()
+        val retryAfter = ((oldest + windowMs) - nowMs).coerceAtLeast(1L)
+        return RateLimitDecision(allowed = false, retryAfterMs = retryAfter)
+      }
+      return RateLimitDecision(allowed = true)
+    }
+  }
+
+  fun record(key: String, nowMs: Long) {
+    val queue = buckets.computeIfAbsent(key) { ArrayDeque() }
+    synchronized(queue) {
+      pruneExpired(queue, nowMs)
+      queue.addLast(nowMs)
+    }
+  }
+
   fun checkAndConsume(key: String, nowMs: Long): RateLimitDecision {
     val queue = buckets.computeIfAbsent(key) { ArrayDeque() }
     synchronized(queue) {
-      val cutoff = nowMs - windowMs
-      while (queue.isNotEmpty() && queue.first() <= cutoff) {
-        queue.removeFirst()
-      }
+      pruneExpired(queue, nowMs)
       if (queue.size >= maxRequests) {
         val oldest = queue.first()
         val retryAfter = ((oldest + windowMs) - nowMs).coerceAtLeast(1L)
@@ -72,6 +90,13 @@ class SlidingWindowRateLimiter(
       }
       queue.addLast(nowMs)
       return RateLimitDecision(allowed = true)
+    }
+  }
+
+  private fun pruneExpired(queue: ArrayDeque<Long>, nowMs: Long) {
+    val cutoff = nowMs - windowMs
+    while (queue.isNotEmpty() && queue.first() <= cutoff) {
+      queue.removeFirst()
     }
   }
 
@@ -87,6 +112,7 @@ data class EngineSecurityConfig(
   val sessionTokenTtlMs: Long = 8 * 60 * 60 * 1000L,
   val maxFailedPinAttempts: Int = 5,
   val accountLockoutDurationMs: Long = 5 * 60 * 1000L,
+  val maxFailedLoginsPerClientPerMinute: Int = 10,
   val maxAnswerBatchEvents: Int = 50,
   val maxAnswerPayloadBytes: Int = 8 * 1024,
   val maxLifecycleBatchEvents: Int = 50,

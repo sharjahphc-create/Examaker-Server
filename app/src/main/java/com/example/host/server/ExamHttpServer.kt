@@ -46,14 +46,20 @@ class ExamHttpServer(
   private var monitorInstance: Events? = null
 
   @Synchronized
-  fun start(host: String = "0.0.0.0", port: Int = DEFAULT_DEBUG_HTTP_PORT) {
+  fun start(host: String, port: Int = DEFAULT_DEBUG_HTTP_PORT) {
     if (!isDebugBuild) {
       throw IllegalStateException(
         "Plain HTTP server is disabled in release builds. TLS (Milestone S3) is required.",
       )
     }
+    if (host == "0.0.0.0" && !isDebugBuild) {
+      throw IllegalStateException(
+        "Wildcard 0.0.0.0 bind is prohibited outside debug builds.",
+      )
+    }
     if (engineInstance != null) return
 
+    logger("Binding ExamHttpServer to $host:$port (isDebugBuild=$isDebugBuild)")
     val environment = applicationEnvironment()
     val monitor = Events()
     val config = CIO.configuration {

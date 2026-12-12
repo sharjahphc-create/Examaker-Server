@@ -174,6 +174,9 @@ class InMemoryExamStore :
   }
 
   override fun saveEventAndAcceptedAnswer(event: CommittedAnswerEvent): Unit = lock.withLock {
+    require(event.status == com.exammaker.engine.model.AnswerAckStatus.ACCEPTED) {
+      "saveEventAndAcceptedAnswer requires ACCEPTED status"
+    }
     committedEvents[event.sessionId to event.eventId] = event
     answerHistory.add(event)
     val key = event.examId to event.studentId
@@ -187,6 +190,15 @@ class InMemoryExamStore :
         updatedAtMs = event.serverTimestampMs,
       )
     }
+  }
+
+  override fun saveRejectedEvent(event: CommittedAnswerEvent): Unit = lock.withLock {
+    require(
+      event.status == com.exammaker.engine.model.AnswerAckStatus.REJECTED ||
+        event.status == com.exammaker.engine.model.AnswerAckStatus.LATE_REJECTED,
+    ) { "saveRejectedEvent requires REJECTED or LATE_REJECTED status" }
+    committedEvents[event.sessionId to event.eventId] = event
+    answerHistory.add(event)
   }
 
   override fun getAcceptedAnswers(examId: String, studentId: String): List<AcceptedAnswer> = lock.withLock {

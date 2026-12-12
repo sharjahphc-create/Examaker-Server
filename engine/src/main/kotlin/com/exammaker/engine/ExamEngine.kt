@@ -3,6 +3,8 @@ package com.exammaker.engine
 import com.exammaker.engine.crypto.CanonicalJson
 import com.exammaker.engine.crypto.Ed25519KeyPair
 import com.exammaker.engine.crypto.PinHasher
+import com.exammaker.engine.crypto.ReceiptKeyException
+import com.exammaker.engine.crypto.ReceiptKeyProvider
 import com.exammaker.engine.crypto.ReceiptSigner
 import com.exammaker.engine.crypto.TokenGenerator
 import com.exammaker.engine.model.AnswerAck
@@ -33,6 +35,8 @@ import com.exammaker.engine.model.QuestionPayload
 import com.exammaker.engine.model.QuestionType
 import com.exammaker.engine.model.RecordedLifecycleEvent
 import com.exammaker.engine.model.RosterEntry
+import com.exammaker.engine.model.RosterStudentStatus
+import com.exammaker.engine.model.RosterStudentStatusEntry
 import com.exammaker.engine.model.ServerQuestion
 import com.exammaker.engine.model.SessionRevocationReason
 import com.exammaker.engine.model.SessionState
@@ -63,6 +67,7 @@ import com.exammaker.engine.policy.LateAnswerPolicy
 import com.exammaker.engine.policy.RejectAfterDeadlinePolicy
 import com.exammaker.engine.policy.SlidingWindowRateLimiter
 import com.exammaker.engine.policy.SystemClock
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 import kotlin.math.ceil
@@ -85,7 +90,7 @@ class ExamEngine(
   private val lifecycleEventRepository: LifecycleEventRepository,
   private val adminCredentialRepository: AdminCredentialRepository,
   private val pinHasher: PinHasher,
-  private val receiptKeyPair: Ed25519KeyPair,
+  private val receiptKeyProvider: ReceiptKeyProvider,
   private val clock: Clock = SystemClock,
   private val lateAnswerPolicy: LateAnswerPolicy = RejectAfterDeadlinePolicy,
   private val config: EngineSecurityConfig = EngineSecurityConfig(),
@@ -95,12 +100,31 @@ class ExamEngine(
     SlidingWindowRateLimiter(config.helloMaxPerClientPerMinute, 60_000L)
   private val loginClientRateLimiter =
     SlidingWindowRateLimiter(config.loginMaxPerClientPerMinute, 60_000L)
+  private val failedLoginClientLimiter =
+    SlidingWindowRateLimiter(config.maxFailedLoginsPerClientPerMinute, 60_000L)
   private val loginStudentRateLimiter =
     SlidingWindowRateLimiter(config.loginMaxPerStudentPerMinute, 60_000L)
   private val answersSessionRateLimiter =
     SlidingWindowRateLimiter(config.answersMaxPerSessionPerMinute, 60_000L)
 
-  fun receiptPublicKeyBase64Url(): String = receiptKeyPair.publicKeyBase64Url()
+  fun receiptPublicKeyBase64Url(): String {
+    val runtime = examRepository.getRuntimeState()
+    return requireReceiptKeyPair(allowCreate = runtime.status == ExamStatus.NOT_STARTED).publicKeyBase64Url()
+  }
+
+  private fun requireReceiptKeyPair(allowCreate: Boolean): Ed25519KeyPair =
+    try {
+      receiptKeyProvider.getOrCreateKeyPair(allowCreate = allowCreate)
+    } catch (e: ReceiptKeyException) {
+      throw EngineException(
+        httpStatus = 500,
+        error = ErrorResponse(
+          code = ErrorCode.INTERNAL,
+          message = e.message ?: "Receipt signing key unavailable.",
+          retryable = false,
+        ),
+      )
+    }
 
   // -------------------------------------------------------------------------
   // Student API Routes (matching api/openapi.yaml 0.1.0-draft)
@@ -138,20 +162,32 @@ class ExamEngine(
     if (!clientLimit.allowed) {
       throw rateLimitedException(clientLimit.retryAfterMs)
     }
+    val failedClientLimit = failedLoginClientLimiter.checkAllowed(clientKey, now)
+    if (!failedClientLimit.allowed) {
+      throw rateLimitedException(failedClientLimit.retryAfterMs)
+    }
     val studentLimit = loginStudentRateLimiter.checkAndConsume(request.studentId, now)
     if (!studentLimit.allowed) {
       throw rateLimitedException(studentLimit.retryAfterMs)
     }
 
     val exam = examRepository.getExamDefinition()
-    if (exam == null || request.joinCode != exam.joinCode) {
+    val joinCodeMatches = exam != null && constantTimeEquals(request.joinCode, exam.joinCode)
+    if (exam == null || !joinCodeMatches) {
+      pinHasher.verifyPin(request.pin, DUMMY_SALT_HEX, DUMMY_HASH_HEX)
+      failedLoginClientLimiter.record(clientKey, now)
       throw invalidCredentialsException()
     }
 
     val entry = rosterRepository.findByStudentId(request.studentId)
-      ?: throw invalidCredentialsException()
+    if (entry == null) {
+      pinHasher.verifyPin(request.pin, DUMMY_SALT_HEX, DUMMY_HASH_HEX)
+      failedLoginClientLimiter.record(clientKey, now)
+      throw invalidCredentialsException()
+    }
 
     if (entry.lockedByNotMe) {
+      failedLoginClientLimiter.record(clientKey, now)
       throw EngineException(
         httpStatus = 401,
         error = ErrorResponse(
@@ -164,6 +200,7 @@ class ExamEngine(
 
     val lockoutUntil = entry.lockoutUntilMs
     if (lockoutUntil != null && now < lockoutUntil) {
+      failedLoginClientLimiter.record(clientKey, now)
       val remainingMs = (lockoutUntil - now).coerceAtLeast(1L)
       throw EngineException(
         httpStatus = 401,
@@ -178,7 +215,7 @@ class ExamEngine(
 
     val pinValid = pinHasher.verifyPin(request.pin, entry.pinSaltHex, entry.pinHashHex)
     if (!pinValid) {
-      handleFailedPinAttempt(entry, now)
+      handleFailedPinAttempt(entry, now, clientKey)
     }
 
     return txRunner.runInTransaction {
@@ -259,6 +296,11 @@ class ExamEngine(
         summary = "Session $sessionId created (identityConfirmed=false).",
       )
 
+      val runtime = examRepository.getRuntimeState()
+      val receiptPublicKey = requireReceiptKeyPair(
+        allowCreate = runtime.status == ExamStatus.NOT_STARTED,
+      ).publicKeyBase64Url()
+
       LoginResponse(
         sessionId = sessionId,
         sessionToken = rawToken,
@@ -273,7 +315,7 @@ class ExamEngine(
         ),
         serverTimeMs = now,
         identityConfirmed = false,
-        receiptPublicKey = receiptKeyPair.publicKeyBase64Url(),
+        receiptPublicKey = receiptPublicKey,
       )
     }
   }
@@ -471,7 +513,13 @@ class ExamEngine(
 
         val existing = answerRepository.findEvent(freshSession.sessionId, event.eventId)
         if (existing != null) {
-          acks.add(AnswerAck(eventId = event.eventId, status = AnswerAckStatus.DUPLICATE))
+          acks.add(
+            AnswerAck(
+              eventId = event.eventId,
+              status = AnswerAckStatus.DUPLICATE,
+              originalStatus = existing.status,
+            ),
+          )
           continue
         }
 
@@ -498,11 +546,35 @@ class ExamEngine(
         }
 
         if (!lateAnswerPolicy.isLateAnswerAllowed(now, studentDeadlineMs)) {
+          val lateReason = "Answer received after student deadline"
+          val lateEvent = CommittedAnswerEvent(
+            eventId = event.eventId,
+            examId = exam.examId,
+            sessionId = freshSession.sessionId,
+            studentId = freshSession.studentId,
+            questionId = event.questionId,
+            sequenceNumber = event.sequenceNumber,
+            clientTimestampMs = event.clientTimestampMs,
+            serverTimestampMs = now,
+            schemaVersion = event.schemaVersion,
+            payload = event.payload,
+            status = AnswerAckStatus.LATE_REJECTED,
+            rejectionReason = lateReason,
+          )
+          answerRepository.saveRejectedEvent(lateEvent)
+          currentSequence = expectedSequence
+          auditRepository.appendAudit(
+            timestampMs = now,
+            eventType = "ANSWER_LATE_REJECTED",
+            actorType = "STUDENT",
+            actorId = freshSession.studentId,
+            summary = "Late rejected seq=$expectedSequence questionId=${event.questionId}.",
+          )
           acks.add(
             AnswerAck(
               eventId = event.eventId,
               status = AnswerAckStatus.LATE_REJECTED,
-              reason = "Answer received after student deadline",
+              reason = lateReason,
             ),
           )
           continue
@@ -511,6 +583,29 @@ class ExamEngine(
         val question = questionsById[event.questionId]
         val payloadError = validateAnswerPayload(question, event.payload)
         if (payloadError != null) {
+          val rejectedEvent = CommittedAnswerEvent(
+            eventId = event.eventId,
+            examId = exam.examId,
+            sessionId = freshSession.sessionId,
+            studentId = freshSession.studentId,
+            questionId = event.questionId,
+            sequenceNumber = event.sequenceNumber,
+            clientTimestampMs = event.clientTimestampMs,
+            serverTimestampMs = now,
+            schemaVersion = event.schemaVersion,
+            payload = event.payload,
+            status = AnswerAckStatus.REJECTED,
+            rejectionReason = payloadError,
+          )
+          answerRepository.saveRejectedEvent(rejectedEvent)
+          currentSequence = expectedSequence
+          auditRepository.appendAudit(
+            timestampMs = now,
+            eventType = "ANSWER_REJECTED",
+            actorType = "STUDENT",
+            actorId = freshSession.studentId,
+            summary = "Rejected seq=$expectedSequence questionId=${event.questionId}: $payloadError.",
+          )
           acks.add(
             AnswerAck(
               eventId = event.eventId,
@@ -532,6 +627,7 @@ class ExamEngine(
           serverTimestampMs = now,
           schemaVersion = event.schemaVersion,
           payload = event.payload,
+          status = AnswerAckStatus.ACCEPTED,
         )
         answerRepository.saveEventAndAcceptedAnswer(committed)
         currentSequence = expectedSequence
@@ -586,7 +682,6 @@ class ExamEngine(
     }
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
-    requireIdentityConfirmed(session)
     if (request.sessionId != session.sessionId) {
       throw validationFailedException("Session ID mismatch.")
     }
@@ -603,6 +698,13 @@ class ExamEngine(
       }
 
       val runtime = examRepository.getRuntimeState()
+      if (runtime.status == ExamStatus.ENDED) {
+        throw EngineException(
+          httpStatus = 409,
+          error = ErrorResponse(ErrorCode.EXAM_ENDED, "Exam has already ended.", retryable = false),
+        )
+      }
+      requireIdentityConfirmed(freshSession)
       requireExamAcceptingAnswers(runtime.status)
 
       val record = createAndCommitSubmission(
@@ -688,6 +790,8 @@ class ExamEngine(
   fun startExam(adminToken: String?, durationOverrideMs: Long? = null): ExamRuntimeState {
     val now = clock.nowMs()
     val adminId = authenticateAdmin(adminToken, now)
+    // Fail closed BEFORE transitioning exam state if the persistent receipt signing key cannot load.
+    requireReceiptKeyPair(allowCreate = true)
     return txRunner.runInTransaction {
       val exam = examRepository.getExamDefinition()
         ?: throw EngineException(
@@ -806,15 +910,19 @@ class ExamEngine(
       for (entry in roster) {
         val existing = submissionRepository.findSubmissionByStudent(exam.examId, entry.studentId)
         if (existing == null) {
-          val latestSession = sessions.lastOrNull { it.studentId == entry.studentId }
-          createAndCommitSubmission(
-            examId = exam.examId,
-            studentId = entry.studentId,
-            sessionId = latestSession?.sessionId ?: "server_finalized_${entry.studentId}",
-            idempotencyKey = "server-finalized:${exam.examId}:${entry.studentId}",
-            nowMs = now,
-            serverFinalized = true,
-          )
+          val confirmedSession = sessions.lastOrNull {
+            it.studentId == entry.studentId && it.identityConfirmed
+          }
+          if (confirmedSession != null) {
+            createAndCommitSubmission(
+              examId = exam.examId,
+              studentId = entry.studentId,
+              sessionId = confirmedSession.sessionId,
+              idempotencyKey = "server-finalized:${exam.examId}:${entry.studentId}",
+              nowMs = now,
+              serverFinalized = true,
+            )
+          }
         }
       }
 
@@ -823,7 +931,7 @@ class ExamEngine(
         eventType = "EXAM_ENDED",
         actorType = "TEACHER_ADMIN",
         actorId = adminId,
-        summary = "Exam ${exam.examId} ended and unsubmitted students finalized by server.",
+        summary = "Exam ${exam.examId} ended and confirmed unsubmitted students finalized by server.",
       )
       next
     }
@@ -935,6 +1043,32 @@ class ExamEngine(
     return auditRepository.verifyChain()
   }
 
+  fun getRosterStatuses(adminToken: String?): List<RosterStudentStatusEntry> {
+    authenticateAdmin(adminToken, clock.nowMs())
+    val exam = examRepository.getExamDefinition()
+    val roster = rosterRepository.listRoster()
+    val sessionsByStudent = sessionRepository.listSessions().groupBy { it.studentId }
+    val submissionsByStudent = if (exam != null) {
+      submissionRepository.listSubmissions(exam.examId).associateBy { it.studentId }
+    } else {
+      emptyMap()
+    }
+    return roster.map { entry ->
+      val submission = submissionsByStudent[entry.studentId]
+      val status = when {
+        submission != null && submission.serverFinalized -> RosterStudentStatus.SERVER_FINALIZED
+        submission != null -> RosterStudentStatus.SUBMITTED
+        !sessionsByStudent[entry.studentId].isNullOrEmpty() -> RosterStudentStatus.LOGGED_IN
+        else -> RosterStudentStatus.NOT_LOGGED_IN
+      }
+      RosterStudentStatusEntry(
+        studentId = entry.studentId,
+        displayName = entry.displayName,
+        status = status,
+      )
+    }
+  }
+
   fun getDisconnectedStudents(adminToken: String?): List<String> {
     val now = clock.nowMs()
     authenticateAdmin(adminToken, now)
@@ -958,7 +1092,7 @@ class ExamEngine(
       throw EngineException(
         httpStatus = 403,
         error = ErrorResponse(
-          code = ErrorCode.INVALID_CREDENTIALS,
+          code = ErrorCode.FORBIDDEN,
           message = "Student token required.",
           retryable = false,
         ),
@@ -1004,7 +1138,7 @@ class ExamEngine(
       throw EngineException(
         httpStatus = 403,
         error = ErrorResponse(
-          code = ErrorCode.INVALID_CREDENTIALS,
+          code = ErrorCode.FORBIDDEN,
           message = "Teacher authorization required.",
           retryable = false,
         ),
@@ -1026,7 +1160,11 @@ class ExamEngine(
     }
   }
 
-  private fun handleFailedPinAttempt(entry: RosterEntry, nowMs: Long): Nothing {
+  private fun constantTimeEquals(a: String, b: String): Boolean =
+    MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+
+  private fun handleFailedPinAttempt(entry: RosterEntry, nowMs: Long, clientKey: String): Nothing {
+    failedLoginClientLimiter.record(clientKey, nowMs)
     val updated = txRunner.runInTransaction {
       val fresh = rosterRepository.findByStudentId(entry.studentId) ?: entry
       val attempts = fresh.failedLoginAttempts + 1
@@ -1046,7 +1184,7 @@ class ExamEngine(
             alertId = "alt_${UUID.randomUUID().toString().replace("-", "").take(12)}",
             type = TeacherAlertType.ACCOUNT_LOCKED,
             studentId = fresh.studentId,
-            message = "Student account temporarily locked after $attempts failed PIN attempts.",
+            message = "Student ${fresh.studentId} login temporarily locked after $attempts failed PIN attempts from client $clientKey.",
             createdAtMs = nowMs,
           ),
         )
@@ -1055,7 +1193,7 @@ class ExamEngine(
           eventType = "LOGIN_LOCKED",
           actorType = "STUDENT",
           actorId = fresh.studentId,
-          summary = "Account locked after $attempts failed attempts.",
+          summary = "Account locked after $attempts failed attempts from client $clientKey.",
         )
       } else {
         auditRepository.appendAudit(
@@ -1063,7 +1201,7 @@ class ExamEngine(
           eventType = "LOGIN_FAILED",
           actorType = "STUDENT",
           actorId = fresh.studentId,
-          summary = "Failed login attempt ($attempts/${config.maxFailedPinAttempts}).",
+          summary = "Failed login attempt ($attempts/${config.maxFailedPinAttempts}) from client $clientKey.",
         )
       }
       nextEntry
@@ -1096,8 +1234,9 @@ class ExamEngine(
     val answersSha256Hex = CanonicalJson.computeAnswersSha256Hex(acceptedMap)
     val submissionId = "sub_${UUID.randomUUID().toString().replace("-", "").take(12)}"
     val receiptId = "rcpt_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+    val signingKeyPair = requireReceiptKeyPair(allowCreate = false)
     val receipt = ReceiptSigner.signReceipt(
-      keyPair = receiptKeyPair,
+      keyPair = signingKeyPair,
       receiptId = receiptId,
       examId = examId,
       studentId = studentId,
@@ -1313,5 +1452,10 @@ class ExamEngine(
       ),
       retryAfterSeconds = seconds,
     )
+  }
+
+  companion object {
+    private const val DUMMY_SALT_HEX = "00112233445566778899aabbccddeeff"
+    private const val DUMMY_HASH_HEX = "0000000000000000000000000000000000000000000000000000000000000000"
   }
 }
