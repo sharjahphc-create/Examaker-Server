@@ -73,6 +73,7 @@ import com.exammaker.engine.policy.SlidingWindowRateLimiter
 import com.exammaker.engine.policy.SystemClock
 import com.exammaker.engine.teacher.ConfigureExamRequest
 import com.exammaker.engine.teacher.ExamGradingEngine
+import com.exammaker.engine.teacher.ExamQuestionnaireParser
 import com.exammaker.engine.teacher.ExamResultsReport
 import com.exammaker.engine.teacher.GeneratedStudentPin
 import com.exammaker.engine.teacher.LiveDashboardSummary
@@ -1516,6 +1517,36 @@ class ExamEngine(
         actorType = "TEACHER_ADMIN",
         actorId = adminId,
         summary = "Configured exam ${updated.examId} (practice=${updated.isPracticeMode}, section=${updated.sectionName ?: "ALL"}, durationMin=${request.durationMinutes}).",
+      )
+    }
+    return getLiveDashboard(adminToken)
+  }
+
+  fun importExamQuestionnaireJson(adminToken: String?, rawJson: String): LiveDashboardSummary {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    val fallbackExamId = "exam_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+    val parsedExam = ExamQuestionnaireParser.parse(rawJson = rawJson, fallbackExamId = fallbackExamId)
+
+    txRunner.runInTransaction {
+      val runtime = examRepository.getRuntimeState()
+      if (runtime.status != ExamStatus.NOT_STARTED) {
+        throw EngineException(
+          httpStatus = 409,
+          error = ErrorResponse(
+            ErrorCode.VALIDATION_FAILED,
+            "Exam questionnaire can only be imported before the exam starts (status must be NOT_STARTED).",
+            retryable = false,
+          ),
+        )
+      }
+      examRepository.saveExamDefinition(parsedExam)
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "EXAM_QUESTIONNAIRE_IMPORTED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Imported exam questionnaire ${parsedExam.examId} ('${parsedExam.title}', ${parsedExam.questions.size} questions, durationMin=${parsedExam.defaultDurationMs / 60_000L}).",
       )
     }
     return getLiveDashboard(adminToken)

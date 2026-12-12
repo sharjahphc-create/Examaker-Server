@@ -123,6 +123,11 @@
     <string name="action_resume_exam">Resume</string>
     <string name="action_end_exam">End Exam</string>
     <string name="action_import_roster_csv">Import Roster CSV</string>
+    <string name="action_import_exam_json">Import Exam JSON</string>
+    <string name="teacher_templates_title">Sample Templates</string>
+    <string name="teacher_templates_hint">Download a sample to see the exact format, edit it on your device, then import it above.</string>
+    <string name="action_download_exam_template">Exam Template (.json)</string>
+    <string name="action_download_roster_template">Roster Template (.csv)</string>
     <string name="teacher_filter_all_sections">All Sections</string>
     <string name="teacher_needs_review_title">Needs Review</string>
     <string name="teacher_needs_review_empty">No urgent student issues right now.</string>

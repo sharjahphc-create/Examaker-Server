@@ -52,12 +52,14 @@ import com.exammaker.engine.policy.TlsCertificateProvider
 import com.exammaker.engine.readiness.HostReadinessReport
 import com.exammaker.engine.readiness.ReadinessSeverity
 import com.exammaker.engine.teacher.ConfigureExamRequest
+import com.exammaker.engine.teacher.ExamQuestionnaireParser
 import com.exammaker.engine.teacher.ExamResultsReport
 import com.exammaker.engine.teacher.GeneratedStudentPin
 import com.exammaker.engine.teacher.LiveDashboardSummary
 import com.exammaker.engine.teacher.MakeUpExamRequest
 import com.exammaker.engine.teacher.RegradeRequest
 import com.exammaker.engine.teacher.RosterCsvImportRequest
+import com.exammaker.engine.teacher.TeacherTemplates
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -708,7 +710,7 @@ object HostController {
 
   fun importRosterCsvFromUri(context: Context, uri: Uri, defaultSection: String = ""): Boolean =
     runTeacherAction(context) { eng, token ->
-      val csvBytes = readBoundedUriBytes(context, uri, MAX_ROSTER_CSV_BYTES)
+      val csvBytes = readBoundedUriBytes(context, uri, MAX_ROSTER_CSV_BYTES, label = "CSV file")
       val csvText = csvBytes.toString(Charsets.UTF_8)
       val result = eng.importRosterCsv(
         adminToken = token,
@@ -718,6 +720,49 @@ object HostController {
       refreshTeacherSnapshotsInternal(
         actionMessage = "Roster imported: ${result.importedCount} added, ${result.updatedCount} updated$warnSuffix.",
         generatedPins = result.generatedPins,
+      )
+    }
+
+  fun importExamQuestionnaireFromUri(context: Context, uri: Uri): Boolean =
+    runTeacherAction(context) { eng, token ->
+      val jsonBytes = readBoundedUriBytes(
+        context = context,
+        uri = uri,
+        maxBytes = ExamQuestionnaireParser.MAX_EXAM_JSON_BYTES,
+        label = "Exam JSON file",
+      )
+      val jsonText = jsonBytes.toString(Charsets.UTF_8)
+      val summary = eng.importExamQuestionnaireJson(adminToken = token, rawJson = jsonText)
+      refreshTeacherSnapshotsInternal(
+        actionMessage = "Exam loaded: ${summary.examTitle ?: "Untitled"} (join code ${summary.joinCode ?: "-"}).",
+      )
+    }
+
+  fun exportExamTemplateToUri(context: Context, uri: Uri): Boolean =
+    runTeacherAction(context) { _, _ ->
+      val templateJson = TeacherTemplates.sampleExamQuestionnaireJson()
+      val out = context.applicationContext.contentResolver.openOutputStream(uri, "wt")
+        ?: throw IllegalStateException("Could not open destination file for exam template.")
+      out.use { stream ->
+        stream.write(templateJson.toByteArray(Charsets.UTF_8))
+        stream.flush()
+      }
+      refreshTeacherSnapshotsInternal(
+        actionMessage = "Exam questionnaire template saved. Edit it, then tap Import Exam JSON.",
+      )
+    }
+
+  fun exportRosterTemplateToUri(context: Context, uri: Uri): Boolean =
+    runTeacherAction(context) { _, _ ->
+      val templateCsv = TeacherTemplates.sampleRosterCsv()
+      val out = context.applicationContext.contentResolver.openOutputStream(uri, "wt")
+        ?: throw IllegalStateException("Could not open destination file for roster template.")
+      out.use { stream ->
+        stream.write(templateCsv.toByteArray(Charsets.UTF_8))
+        stream.flush()
+      }
+      refreshTeacherSnapshotsInternal(
+        actionMessage = "Roster template saved. Edit the CSV, then tap Import Roster CSV.",
       )
     }
 
@@ -819,9 +864,14 @@ object HostController {
     }
   }
 
-  private fun readBoundedUriBytes(context: Context, uri: Uri, maxBytes: Int): ByteArray {
+  private fun readBoundedUriBytes(
+    context: Context,
+    uri: Uri,
+    maxBytes: Int,
+    label: String = "File",
+  ): ByteArray {
     val input = context.applicationContext.contentResolver.openInputStream(uri)
-      ?: throw IllegalStateException("Could not open selected CSV file.")
+      ?: throw IllegalStateException("Could not open selected $label.")
     return input.use { stream ->
       val buffer = ByteArray(4096)
       val out = ByteArrayOutputStream()
@@ -831,7 +881,7 @@ object HostController {
         if (read < 0) break
         total += read
         if (total > maxBytes) {
-          throw IllegalArgumentException("CSV file exceeds maximum size of ${maxBytes / 1024} KB.")
+          throw IllegalArgumentException("$label exceeds maximum size of ${maxBytes / 1024} KB.")
         }
         out.write(buffer, 0, read)
       }

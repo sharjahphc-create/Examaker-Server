@@ -27,6 +27,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -196,17 +198,26 @@ fun TeacherDashboardScreen(
           PlainStatusBanner(dashboard = dashboard, fallbackStatus = state.examStatus)
         }
 
-        // 2. Exam lifecycle + Configure + Roster CSV Import controls
+        // 2. Exam lifecycle + Configure + Exam JSON & Roster CSV Import controls
         item(key = "exam_controls") {
           ExamControlPanel(
             dashboard = dashboard,
             fallbackStatus = state.examStatus,
             onConfigureClick = { showConfigureDialog = true },
+            onImportExamJsonClick = callbacks.onImportExamQuestionnaire,
             onImportCsvClick = callbacks.onImportRosterCsv,
             onStartExam = callbacks.onStartExam,
             onPauseExam = callbacks.onPauseExam,
             onResumeExam = callbacks.onResumeExam,
             onEndExamClick = { showEndConfirmDialog = true },
+          )
+        }
+
+        // 2b. Downloadable sample templates for Exam Questionnaire (.json) and Roster (.csv)
+        item(key = "sample_templates") {
+          SampleTemplatesSection(
+            onDownloadExamTemplate = callbacks.onDownloadExamTemplate,
+            onDownloadRosterTemplate = callbacks.onDownloadRosterTemplate,
           )
         }
 
@@ -519,6 +530,7 @@ private fun ExamControlPanel(
   dashboard: LiveDashboardSummary?,
   fallbackStatus: ExamStatus,
   onConfigureClick: () -> Unit,
+  onImportExamJsonClick: () -> Unit,
   onImportCsvClick: () -> Unit,
   onStartExam: () -> Unit,
   onPauseExam: () -> Unit,
@@ -627,6 +639,22 @@ private fun ExamControlPanel(
       }
 
       OutlinedButton(
+        onClick = onImportExamJsonClick,
+        enabled = status == ExamStatus.NOT_STARTED,
+        modifier = Modifier
+          .defaultMinSize(minHeight = 48.dp)
+          .testTag("dashboard_import_exam_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.Description,
+          contentDescription = null,
+          modifier = Modifier.size(18.dp),
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(stringResource(R.string.action_import_exam_json))
+      }
+
+      OutlinedButton(
         onClick = onImportCsvClick,
         modifier = Modifier
           .defaultMinSize(minHeight = 48.dp)
@@ -639,6 +667,73 @@ private fun ExamControlPanel(
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(stringResource(R.string.action_import_roster_csv))
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SampleTemplatesSection(
+  onDownloadExamTemplate: () -> Unit,
+  onDownloadRosterTemplate: () -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(12.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("sample_templates_section"),
+  ) {
+    Column(
+      modifier = Modifier.padding(14.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Text(
+        text = stringResource(R.string.teacher_templates_title),
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.onSurface,
+      )
+      Text(
+        text = stringResource(R.string.teacher_templates_hint),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        OutlinedButton(
+          onClick = onDownloadExamTemplate,
+          modifier = Modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("dashboard_download_exam_template_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Download,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(stringResource(R.string.action_download_exam_template))
+        }
+
+        OutlinedButton(
+          onClick = onDownloadRosterTemplate,
+          modifier = Modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("dashboard_download_roster_template_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Download,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(stringResource(R.string.action_download_roster_template))
+        }
       }
     }
   }

@@ -25,6 +25,7 @@ import com.example.host.ui.HostAppShell
 import com.example.host.ui.HostViewModel
 import com.example.host.ui.TeacherCallbacks
 import com.example.ui.theme.ExamMakerHostTheme
+import com.exammaker.engine.teacher.TeacherTemplates
 
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,6 +93,30 @@ class MainActivity : ComponentActivity() {
           }
         }
 
+        val importExamJsonLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.OpenDocument(),
+        ) { sourceUri ->
+          if (sourceUri != null) {
+            hostViewModel.onImportExamQuestionnaireSelected(sourceUri)
+          }
+        }
+
+        val exportExamTemplateLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.CreateDocument("application/json"),
+        ) { targetUri ->
+          if (targetUri != null) {
+            hostViewModel.onExportExamTemplateSelected(targetUri)
+          }
+        }
+
+        val exportRosterTemplateLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.CreateDocument("text/csv"),
+        ) { targetUri ->
+          if (targetUri != null) {
+            hostViewModel.onExportRosterTemplateSelected(targetUri)
+          }
+        }
+
         val exportResultsCsvLauncher = rememberLauncherForActivityResult(
           contract = ActivityResultContracts.CreateDocument("text/csv"),
         ) { targetUri ->
@@ -155,6 +180,17 @@ class MainActivity : ComponentActivity() {
               importRosterCsvLauncher.launch(
                 arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*"),
               )
+            },
+            onImportExamQuestionnaire = {
+              importExamJsonLauncher.launch(
+                arrayOf("application/json", "text/plain", "*/*"),
+              )
+            },
+            onDownloadExamTemplate = {
+              exportExamTemplateLauncher.launch(TeacherTemplates.DEFAULT_EXAM_TEMPLATE_FILENAME)
+            },
+            onDownloadRosterTemplate = {
+              exportRosterTemplateLauncher.launch(TeacherTemplates.DEFAULT_ROSTER_TEMPLATE_FILENAME)
             },
             onExtendStudentDeadline = hostViewModel::extendStudentDeadline,
             onApproveReplacement = hostViewModel::approveSessionReplacement,

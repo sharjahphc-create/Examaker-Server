@@ -342,6 +342,18 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     runTeacherTask { HostController.importRosterCsvFromUri(getApplication(), uri, defaultSection) }
   }
 
+  fun onImportExamQuestionnaireSelected(uri: Uri) {
+    runTeacherTask { HostController.importExamQuestionnaireFromUri(getApplication(), uri) }
+  }
+
+  fun onExportExamTemplateSelected(uri: Uri) {
+    runTeacherTask { HostController.exportExamTemplateToUri(getApplication(), uri) }
+  }
+
+  fun onExportRosterTemplateSelected(uri: Uri) {
+    runTeacherTask { HostController.exportRosterTemplateToUri(getApplication(), uri) }
+  }
+
   fun extendStudentDeadline(studentId: String, minutes: Int) {
     runTeacherTask { HostController.extendStudentDeadline(getApplication(), studentId, minutes) }
   }

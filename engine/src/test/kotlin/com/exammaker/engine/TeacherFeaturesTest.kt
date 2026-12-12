@@ -28,11 +28,13 @@ import com.exammaker.engine.model.TrueFalsePayload
 import com.exammaker.engine.persistence.InMemoryExamStore
 import com.exammaker.engine.policy.MutableTestClock
 import com.exammaker.engine.teacher.ConfigureExamRequest
+import com.exammaker.engine.teacher.ExamQuestionnaireParser
 import com.exammaker.engine.teacher.MakeUpExamRequest
 import com.exammaker.engine.teacher.NeedsReviewKind
 import com.exammaker.engine.teacher.RegradeRequest
 import com.exammaker.engine.teacher.RosterCsvImportRequest
 import com.exammaker.engine.teacher.RosterCsvParser
+import com.exammaker.engine.teacher.TeacherTemplates
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -527,5 +529,137 @@ class TeacherFeaturesTest {
     }
 
     assertTrue(RosterCsvParser.parse("student_id,display_name\nS1,A\n").rows.size == 1)
+  }
+
+  @Test
+  fun `sample roster template round-trips cleanly with zero errors and demonstrates quoted names and blank PIN auto-generation`() {
+    val h = createHarness()
+    val templateCsv = TeacherTemplates.sampleRosterCsv()
+
+    val parsed = RosterCsvParser.parse(templateCsv)
+    assertTrue("Expected zero parse errors, got: ${parsed.errors}", parsed.errors.isEmpty())
+    assertEquals(4, parsed.rows.size)
+    assertEquals("Reyes, Marco", parsed.rows[1].displayName)
+    assertEquals(null, parsed.rows[2].pin)
+
+    val imported = h.engine.importRosterCsv(
+      h.adminToken,
+      RosterCsvImportRequest(csvText = templateCsv),
+    )
+    assertEquals(4, imported.importedCount)
+    assertEquals(0, imported.skippedCount)
+    assertEquals(1, imported.generatedPins.size)
+    assertEquals("S-1003", imported.generatedPins.single().studentId)
+    assertEquals(6, imported.generatedPins.single().pin.length)
+  }
+
+  @Test
+  fun `sample exam questionnaire template round-trips through importExamQuestionnaireJson, grades all 4 types, never leaks keys, and enforces auth and NOT_STARTED`() {
+    val h = createHarness()
+    val templateJson = TeacherTemplates.sampleExamQuestionnaireJson()
+
+    val dashboard = h.engine.importExamQuestionnaireJson(h.adminToken, templateJson)
+    assertEquals("sample_science_quiz_1", dashboard.examId)
+    assertEquals("General Science Midterm (Sample Template)", dashboard.examTitle)
+    assertEquals("SCI2026", dashboard.joinCode)
+    assertTrue(h.engine.verifyAuditChain(h.adminToken).valid)
+
+    // Import sample roster and start the imported exam
+    val rosterImport = h.engine.importRosterCsv(
+      h.adminToken,
+      RosterCsvImportRequest(csvText = TeacherTemplates.sampleRosterCsv()),
+    )
+    assertEquals(4, rosterImport.importedCount)
+    h.engine.startExam(h.adminToken)
+
+    // Importing a new exam questionnaire while ACTIVE must fail with 409
+    val activeErr = expectEngineException {
+      h.engine.importExamQuestionnaireJson(h.adminToken, templateJson)
+    }
+    assertEquals(409, activeErr.httpStatus)
+
+    // Student logs in with template join code & sample PIN, verifies no answer keys leak
+    val login = h.engine.login(LoginRequest("SCI2026", "S-1001", "482910", 1), "10.0.0.5")
+    val studentBearer = "Bearer ${login.sessionToken}"
+    h.engine.confirmIdentity(studentBearer)
+
+    val studentForbidden = expectEngineException {
+      h.engine.importExamQuestionnaireJson(studentBearer, templateJson)
+    }
+    assertEquals(403, studentForbidden.httpStatus)
+    assertEquals(ErrorCode.FORBIDDEN, studentForbidden.error.code)
+
+    val studentExam = h.engine.getExam(studentBearer)
+    assertEquals(5, studentExam.questions.size)
+    val serialized = CanonicalJson.wireJson.encodeToString(ExamPayload.serializer(), studentExam)
+    assertFalse(serialized.contains("answerKey"))
+    assertFalse(serialized.contains("correctOptionId"))
+    assertFalse(serialized.contains("acceptedAnswers"))
+
+    // Submit answers covering all 5 questions (q1-q4 auto-graded, q5 manual review)
+    h.engine.submitAnswers(
+      studentBearer,
+      2048,
+      AnswerBatchRequest(
+        listOf(
+          AnswerEvent("t1", "sample_science_quiz_1", login.sessionId, "q1", 1, 100, 1, SingleChoicePayload(selected = "b")),
+          AnswerEvent("t2", "sample_science_quiz_1", login.sessionId, "q2", 2, 101, 1, MultipleSelectPayload(selected = listOf("a", "c"))),
+          AnswerEvent("t3", "sample_science_quiz_1", login.sessionId, "q3", 3, 102, 1, TrueFalsePayload(value = true)),
+          AnswerEvent("t4", "sample_science_quiz_1", login.sessionId, "q4", 4, 103, 1, ShortAnswerPayload(text = "na")),
+          AnswerEvent("t5", "sample_science_quiz_1", login.sessionId, "q5", 5, 104, 1, ShortAnswerPayload(text = "Sunlight powers chlorophyll.")),
+        ),
+      ),
+    )
+    h.engine.submitExam(studentBearer, SubmissionRequest(login.sessionId, "sub-template-1"))
+
+    val report = h.engine.getResultsReport(h.adminToken)
+    val ana = report.studentResults.first { it.studentId == "S-1001" }
+    assertEquals(7.0, ana.earnedPoints, 0.001)
+    assertEquals(10.0, ana.possiblePoints, 0.001)
+    assertEquals(4, ana.correctCount)
+    assertEquals(1, ana.manualReviewCount)
+  }
+
+  @Test
+  fun `ExamQuestionnaireParser rejects invalid JSON, mismatched answer keys, and oversized payloads`() {
+    val invalidSyntax = expectEngineException {
+      ExamQuestionnaireParser.parse("{ not valid json", "fallback_1")
+    }
+    assertEquals(400, invalidSyntax.httpStatus)
+    assertEquals(ErrorCode.VALIDATION_FAILED, invalidSyntax.error.code)
+
+    val badAnswerKeyJson = """
+      {
+        "templateVersion": 1,
+        "title": "Bad Key Test",
+        "joinCode": "TEST01",
+        "durationMinutes": 30,
+        "questions": [
+          {
+            "questionId": "q1",
+            "type": "SINGLE_CHOICE",
+            "prompt": "Pick A",
+            "points": 1.0,
+            "options": [
+              { "optionId": "a", "text": "Option A" },
+              { "optionId": "b", "text": "Option B" }
+            ],
+            "answerKey": { "correctOptionId": "z" }
+          }
+        ]
+      }
+    """.trimIndent()
+    val badKeyErr = expectEngineException {
+      ExamQuestionnaireParser.parse(badAnswerKeyJson, "fallback_2")
+    }
+    assertEquals(400, badKeyErr.httpStatus)
+    assertTrue(badKeyErr.error.message.contains("does not match any optionId"))
+
+    val oversized = " ".repeat(ExamQuestionnaireParser.MAX_EXAM_JSON_BYTES + 10)
+    val sizeErr = expectEngineException {
+      ExamQuestionnaireParser.parse(oversized, "fallback_3")
+    }
+    assertEquals(400, sizeErr.httpStatus)
+    assertTrue(sizeErr.error.message.contains("too large"))
   }
 }

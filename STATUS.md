@@ -85,11 +85,22 @@
 
 ---
 
-## Tests Run (Milestone S7 Verification)
+## Post-S7 Addition — Downloadable Exam & Roster Templates + Exam JSON Import
+
+- **Pure-JVM Templates & Strict Exam Parser (`:engine` — `TeacherTemplates.kt`, `ExamEngine.importExamQuestionnaireJson`):**
+  - Added downloadable sample Roster CSV (`exammaker_roster_template.csv`) demonstrating fixed PINs, blank auto-generated PINs, comma-quoted names, and multiple sections.
+  - Added downloadable sample Exam Questionnaire JSON (`exammaker_exam_template.json`) demonstrating all 4 supported question types (`SINGLE_CHOICE`, `MULTIPLE_SELECT`, `TRUE_FALSE`, auto-graded `SHORT_ANSWER`, and manual-review `SHORT_ANSWER`) with inline plain-English guide notes.
+  - Added strict `ExamQuestionnaireParser` (256 KB cap, max 200 questions, max 10 options/question, unique IDs, answer-key option matching) and admin-only `ExamEngine.importExamQuestionnaireJson` (`403 FORBIDDEN` on student tokens, `409` if exam status is not `NOT_STARTED`, hash-chained audit entry).
+- **Android SAF Export/Import & Teacher Dashboard (`:app` — `ExamServerService.kt`, `HostViewModel.kt`, `HostAppShell.kt`, `MainActivity.kt`, `TeacherDashboardScreen.kt`, `strings.xml`):**
+  - Added zero-permission SAF download buttons (**Exam Template (.json)** and **Roster Template (.csv)**) and **Import Exam JSON** button (disabled while exam is not `NOT_STARTED`) on the Teacher Dashboard.
+
+---
+
+## Tests Run (Latest Verification)
 
 | Check / Command | Result | Exact Observed Scope |
 |---|---|---|
-| `./gradlew :engine:test :loadtest:test :app:testDebugUnitTest :app:assembleDebug --rerun-tasks --console=plain` | PASSED (`1m 17s`, 56 tasks executed) | `:engine:test`: **57/57 passed** (`CertificationSuiteTest`: 8 — BouncyCastle Ed25519 sign/verify/tamper, latency percentiles, Section 7 loopback non-certifying rule, physical Wi-Fi & hotspot register entries, threshold failure checks, `SecretLeakScanner`, `OemGuidanceCatalog`, Markdown report export; `ContractTestVectorsTest`: 3 — all 3 `api/openapi.yaml` vectors verified on BouncyCastle Ed25519; `TeacherFeaturesTest`: 8; `HostReadinessEvaluatorTest`: 7; `BackupCodecTest`: 3; `TlsAndQrTest`: 3; `ExamEngineTest`: 25).<br>`:loadtest:test`: **1/1 passed** (`LoadTestRunnerTest`: live pinned HTTPS TLS 1.2+ 10-student concurrent burst, 30 acked answers, 10 verified Ed25519 receipts, wrong-SPKI refusal, student-token `403` refusal on `/v1/teacher/dashboard`, zero answer-key leak, clean secret-leak scan, and automatic Section 7 loopback non-certifying downgrade).<br>`:app:testDebugUnitTest`: **33/33 passed** (`DeviceCertificationTest`: 3 — isolated SQLite WAL `FULL`/`NORMAL` + PBKDF2 benchmark & temp-file cleanup, Readiness Certification UI/OEM guide/checklist cycling/SAF export button, active-exam diagnostic disable guard; `TeacherUiTest`: 3; `ExamMakerKtorRoutesTest`: 9; `RoomPersistenceAndBackupTest`: 8; `PowerAndReadinessTest`: 4; `ExampleRobolectricTest`: 5; `ExampleUnitTest`: 1).<br>`:app:assembleDebug`: debug APK built cleanly. |
+| `./gradlew :engine:test :loadtest:test :app:testDebugUnitTest :app:assembleDebug --rerun-tasks --console=plain` | PASSED (`1m 8s`, 56 tasks executed) | `:engine:test`: **60/60 passed** (`TeacherFeaturesTest`: 11 — including sample roster & exam template round-trips, grading all 4 question types, parser validation/size limits, active-exam `409` block, and student-token `403 FORBIDDEN`; `CertificationSuiteTest`: 8; `ContractTestVectorsTest`: 3; `HostReadinessEvaluatorTest`: 7; `BackupCodecTest`: 3; `TlsAndQrTest`: 3; `ExamEngineTest`: 25).<br>`:loadtest:test`: **1/1 passed** (`LoadTestRunnerTest`).<br>`:app:testDebugUnitTest`: **34/34 passed** (`TeacherUiTest`: 4 — including template download buttons, `Import Exam JSON` enablement before start, and disabled guard while `ACTIVE`; `DeviceCertificationTest`: 3; `ExamMakerKtorRoutesTest`: 9; `RoomPersistenceAndBackupTest`: 8; `PowerAndReadinessTest`: 4; `ExampleRobolectricTest`: 5; `ExampleUnitTest`: 1).<br>`:app:assembleDebug`: debug APK built cleanly. |
 | `compile_applet` | PASSED | Full AI Studio Android build succeeded. |
 | `.github/workflows/build.yml` (GitHub Actions) | **Prepared, not yet verified** | Workflow prepared, awaiting a green GitHub run (not claimed verified until an owner-reported GitHub Actions run passes). |
 

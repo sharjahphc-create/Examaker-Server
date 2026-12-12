@@ -1,6 +1,8 @@
 package com.example.host
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -201,6 +203,7 @@ class TeacherUiTest {
 
     composeTestRule.onNodeWithTag("dashboard_import_csv_button").performClick()
     assertTrue(importTriggered)
+    composeTestRule.onNodeWithTag("dashboard_import_exam_button").assertIsNotEnabled()
 
     composeTestRule.onNodeWithTag("dashboard_lazy_list")
       .performScrollToNode(hasTestTag("needs_review_item_S2"))
@@ -333,5 +336,70 @@ class TeacherUiTest {
     val makeUp = submittedMakeUp
     assertNotNull(makeUp)
     assertEquals("MKUP24", makeUp!!.newJoinCode)
+  }
+
+  @Test
+  fun `Dashboard exposes downloadable exam and roster templates and enables Import Exam JSON before start`() {
+    var examImportClicked = false
+    var examTemplateDownloaded = false
+    var rosterTemplateDownloaded = false
+
+    composeTestRule.setContent {
+      ExamMakerHostTheme {
+        HostAppShell(
+          state = HostUiState(
+            runtimeState = HostRuntimeState.STOPPED,
+            isAdminPasswordConfigured = true,
+            isTeacherUnlocked = true,
+            examStatus = ExamStatus.NOT_STARTED,
+            dashboardSummary = null,
+          ),
+          needsNotificationPermission = false,
+          onRequestNotificationPermission = {},
+          onSetupAdminPassword = {},
+          onUnlockTeacher = {},
+          onLockTeacher = {},
+          onClearAdminError = {},
+          onUpdatePairingJoinCode = {},
+          onStartServer = {},
+          onStopServer = {},
+          onRebindServer = {},
+          onRefreshAddress = {},
+          onProbeHello = {},
+          onRunIntegrityCheck = {},
+          onSelectBackupFolder = {},
+          onArmAutoBackupPassphrase = {},
+          onExportBackupNow = {},
+          onRestoreBackup = {},
+          onRefreshReadiness = {},
+          onOpenBatterySettings = {},
+          teacherCallbacks = TeacherCallbacks(
+            onImportExamQuestionnaire = { examImportClicked = true },
+            onDownloadExamTemplate = { examTemplateDownloaded = true },
+            onDownloadRosterTemplate = { rosterTemplateDownloaded = true },
+          ),
+          initialDestination = HostDestination.DASHBOARD,
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("dashboard_import_exam_button")
+      .assertIsDisplayed()
+      .assertIsEnabled()
+      .performClick()
+    assertTrue(examImportClicked)
+
+    composeTestRule.onNodeWithTag("dashboard_lazy_list")
+      .performScrollToNode(hasTestTag("sample_templates_section"))
+    composeTestRule.onNodeWithTag("dashboard_download_exam_template_button")
+      .assertIsDisplayed()
+      .performClick()
+    assertTrue(examTemplateDownloaded)
+
+    composeTestRule.onNodeWithTag("dashboard_download_roster_template_button")
+      .assertIsDisplayed()
+      .performClick()
+    assertTrue(rosterTemplateDownloaded)
   }
 }
