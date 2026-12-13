@@ -42,4 +42,13 @@ sealed class LiveServerMessage {
   data class SessionRevoked(
     val reason: SessionRevocationReason,
   ) : LiveServerMessage()
+
+  @Serializable
+  @SerialName("teacher.message")
+  data class TeacherMessage(
+    val messageSeq: Int,
+    val text: String,
+    val severity: MessageSeverity,
+    val sentAtMs: Long,
+  ) : LiveServerMessage()
 }

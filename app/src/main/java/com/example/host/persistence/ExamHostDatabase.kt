@@ -26,6 +26,8 @@ class ActiveExamMigrationBlockedException(message: String) : IllegalStateExcepti
     AdminTokenEntity::class,
     HostMetaEntity::class,
     BackupHistoryEntity::class,
+    TeacherMessageEntity::class,
+    HelpRequestEntity::class,
   ],
   version = ExamHostDatabase.CURRENT_VERSION,
   exportSchema = false,
@@ -35,7 +37,7 @@ abstract class ExamHostDatabase : RoomDatabase() {
 
   companion object {
     const val DATABASE_NAME = "exammaker_host.db"
-    const val CURRENT_VERSION = 3
+    const val CURRENT_VERSION = 4
 
     /**
      * Real versioned migration from v1 (initial exam host tables) to v2:
@@ -82,6 +84,56 @@ abstract class ExamHostDatabase : RoomDatabase() {
     }
 
     /**
+     * Real versioned migration from v3 to v4 (Tier 1 features):
+     * - Creates `teacher_messages` table for targeted/broadcast classroom announcements.
+     * - Creates `help_requests` table for student help requests.
+     *
+     * Destructive migration is NEVER enabled: all existing roster, session, answer, submission,
+     * and audit rows remain completely intact.
+     */
+    val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `teacher_messages` (
+            `messageSeq` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+            `examId` TEXT NOT NULL,
+            `targetType` TEXT NOT NULL,
+            `targetSection` TEXT,
+            `targetStudentId` TEXT,
+            `text` TEXT NOT NULL,
+            `severity` TEXT NOT NULL,
+            `sentAtMs` INTEGER NOT NULL
+          )
+          """.trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_teacher_messages_examId` ON `teacher_messages` (`examId`)",
+        )
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS `help_requests` (
+            `requestId` TEXT NOT NULL,
+            `studentId` TEXT NOT NULL,
+            `examId` TEXT NOT NULL,
+            `kind` TEXT NOT NULL,
+            `status` TEXT NOT NULL,
+            `createdAtMs` INTEGER NOT NULL,
+            `resolvedAtMs` INTEGER,
+            PRIMARY KEY(`requestId`)
+          )
+          """.trimIndent(),
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_help_requests_examId_status` ON `help_requests` (`examId`, `status`)",
+        )
+        db.execSQL(
+          "CREATE INDEX IF NOT EXISTS `index_help_requests_examId_studentId` ON `help_requests` (`examId`, `studentId`)",
+        )
+      }
+    }
+
+    /**
      * Guards against running SQLite schema migrations while an exam is ACTIVE
      * (handover Section 4.4: "Never run migrations while an exam is active").
      */
@@ -123,7 +175,7 @@ abstract class ExamHostDatabase : RoomDatabase() {
 
       return Room.databaseBuilder(appCtx, ExamHostDatabase::class.java, dbName)
         .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
         .addCallback(sqlitePragmasCallback())
         .build()
     }

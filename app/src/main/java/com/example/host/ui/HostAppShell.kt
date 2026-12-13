@@ -15,6 +15,7 @@ import androidx.compose.material.icons.outlined.Assessment
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.HealthAndSafety
+import androidx.compose.material.icons.outlined.RateReview
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
@@ -40,10 +41,13 @@ import com.exammaker.engine.readiness.ReadinessSeverity
 import com.exammaker.engine.teacher.ConfigureExamRequest
 import com.exammaker.engine.teacher.MakeUpExamRequest
 import com.exammaker.engine.teacher.RegradeRequest
+import com.exammaker.engine.teacher.StudentReview
+import com.exammaker.engine.teacher.TeacherMessageCreate
 
 enum class HostDestination {
   HOST,
   DASHBOARD,
+  REVIEW,
   RESULTS,
   READINESS,
 }
@@ -58,8 +62,12 @@ data class TeacherCallbacks(
   val onEndExam: () -> Unit = {},
   val onImportRosterCsv: () -> Unit = {},
   val onImportExamQuestionnaire: () -> Unit = {},
+  val onImportQuestionCsv: () -> Unit = {},
   val onDownloadExamTemplate: () -> Unit = {},
   val onDownloadRosterTemplate: () -> Unit = {},
+  val onDownloadQuestionCsvTemplate: () -> Unit = {},
+  val onConfirmQuestionCsvImport: () -> Unit = {},
+  val onDismissQuestionCsvPreview: () -> Unit = {},
   val onExtendStudentDeadline: (String, Int) -> Unit = { _, _ -> },
   val onApproveReplacement: (String) -> Unit = {},
   val onUnlockStudent: (String) -> Unit = {},
@@ -70,6 +78,15 @@ data class TeacherCallbacks(
   val onCreateMakeUpExam: (MakeUpExamRequest) -> Unit = {},
   val onDismissGeneratedPins: () -> Unit = {},
   val onClearTeacherMessages: () -> Unit = {},
+  // Tier 1 callbacks
+  val onSendTeacherMessage: (TeacherMessageCreate) -> Unit = {},
+  val onResolveHelpRequest: (String) -> Unit = {},
+  val onOpenStudentReview: (String, Boolean, Boolean) -> Unit = { _, _, _ -> },
+  val onCloseStudentReview: () -> Unit = {},
+  val onCreateReviewPdf: () -> Unit = {},
+  val onShareActiveReviewPdf: (StudentReview) -> Unit = {},
+  val onCleanupReviewPdfs: () -> Unit = {},
+  val onExportSectionZip: (String?, Boolean, Boolean) -> Unit = { _, _, _ -> },
 )
 
 data class CertificationCallbacks(
@@ -114,7 +131,8 @@ fun HostAppShell(
   val showReadinessAlertDot = readinessSeverity == ReadinessSeverity.BLOCK ||
     readinessSeverity == ReadinessSeverity.WARN
   val needsReviewCount = if (state.isTeacherUnlocked) {
-    state.dashboardSummary?.needsReviewCount ?: 0
+    (state.dashboardSummary?.needsReviewCount ?: 0) +
+      (state.dashboardSummary?.openHelpRequestCount ?: state.openHelpRequests.size)
   } else {
     0
   }
@@ -149,6 +167,21 @@ fun HostAppShell(
             icon = { DashboardTabIcon(needsReviewCount = needsReviewCount) },
             label = { Text(stringResource(R.string.nav_dashboard)) },
             modifier = Modifier.testTag("nav_tab_dashboard"),
+          )
+          NavigationRailItem(
+            selected = currentDestination == HostDestination.REVIEW,
+            onClick = {
+              currentDestination = HostDestination.REVIEW
+              if (state.isTeacherUnlocked) teacherCallbacks.onRefreshTeacher()
+            },
+            icon = {
+              Icon(
+                imageVector = Icons.Outlined.RateReview,
+                contentDescription = stringResource(R.string.nav_review),
+              )
+            },
+            label = { Text(stringResource(R.string.nav_review)) },
+            modifier = Modifier.testTag("nav_tab_review"),
           )
           NavigationRailItem(
             selected = currentDestination == HostDestination.RESULTS,
@@ -245,6 +278,21 @@ fun HostAppShell(
               icon = { DashboardTabIcon(needsReviewCount = needsReviewCount) },
               label = { Text(stringResource(R.string.nav_dashboard)) },
               modifier = Modifier.testTag("nav_tab_dashboard"),
+            )
+            NavigationBarItem(
+              selected = currentDestination == HostDestination.REVIEW,
+              onClick = {
+                currentDestination = HostDestination.REVIEW
+                if (state.isTeacherUnlocked) teacherCallbacks.onRefreshTeacher()
+              },
+              icon = {
+                Icon(
+                  imageVector = Icons.Outlined.RateReview,
+                  contentDescription = stringResource(R.string.nav_review),
+                )
+              },
+              label = { Text(stringResource(R.string.nav_review)) },
+              modifier = Modifier.testTag("nav_tab_review"),
             )
             NavigationBarItem(
               selected = currentDestination == HostDestination.RESULTS,
@@ -415,6 +463,13 @@ private fun ActiveDestinationContent(
     )
 
     HostDestination.DASHBOARD -> TeacherDashboardScreen(
+      state = state,
+      callbacks = teacherCallbacks,
+      onNavigateToHost = onNavigateToHost,
+      contentWindowInsets = childWindowInsets,
+    )
+
+    HostDestination.REVIEW -> TeacherReviewScreen(
       state = state,
       callbacks = teacherCallbacks,
       onNavigateToHost = onNavigateToHost,

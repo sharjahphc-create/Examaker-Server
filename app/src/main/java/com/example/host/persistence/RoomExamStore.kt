@@ -16,7 +16,12 @@ import com.exammaker.engine.model.CommittedAnswerEvent
 import com.exammaker.engine.model.ExamDefinition
 import com.exammaker.engine.model.ExamRuntimeState
 import com.exammaker.engine.model.ExamStatus
+import com.exammaker.engine.model.HelpRequestKind
+import com.exammaker.engine.model.HelpRequestRecord
+import com.exammaker.engine.model.HelpRequestStatus
 import com.exammaker.engine.model.LifecycleEventType
+import com.exammaker.engine.model.MessageSeverity
+import com.exammaker.engine.model.MessageTargetType
 import com.exammaker.engine.model.Receipt
 import com.exammaker.engine.model.RecordedLifecycleEvent
 import com.exammaker.engine.model.RosterEntry
@@ -25,18 +30,21 @@ import com.exammaker.engine.model.StudentSession
 import com.exammaker.engine.model.SubmissionRecord
 import com.exammaker.engine.model.TeacherAlert
 import com.exammaker.engine.model.TeacherAlertType
+import com.exammaker.engine.model.TeacherMessageRecord
 import com.exammaker.engine.persistence.AdminCredentialRepository
 import com.exammaker.engine.persistence.AnswerRepository
 import com.exammaker.engine.persistence.AuditChainHasher
 import com.exammaker.engine.persistence.AuditRepository
 import com.exammaker.engine.persistence.BackupSnapshotPort
 import com.exammaker.engine.persistence.ExamRepository
+import com.exammaker.engine.persistence.HelpRequestRepository
 import com.exammaker.engine.persistence.LifecycleEventRepository
 import com.exammaker.engine.persistence.RosterRepository
 import com.exammaker.engine.persistence.SessionRepository
 import com.exammaker.engine.persistence.SimulatedCommitFailureException
 import com.exammaker.engine.persistence.SubmissionRepository
 import com.exammaker.engine.persistence.TeacherAlertRepository
+import com.exammaker.engine.persistence.TeacherMessageRepository
 import com.exammaker.engine.persistence.TransactionRunner
 import java.util.concurrent.Callable
 import java.util.concurrent.locks.ReentrantLock
@@ -71,6 +79,8 @@ class RoomExamStore(
   TeacherAlertRepository,
   LifecycleEventRepository,
   AdminCredentialRepository,
+  TeacherMessageRepository,
+  HelpRequestRepository,
   BackupSnapshotPort {
 
   private val dao: ExamHostDao = database.examHostDao()
@@ -161,6 +171,8 @@ class RoomExamStore(
     dao.clearAcceptedAnswers()
     dao.clearSessions()
     dao.clearAlerts()
+    dao.clearTeacherMessages()
+    dao.clearHelpRequests()
     dao.clearRoster()
     dao.clearExamDefinition()
 
@@ -397,6 +409,43 @@ class RoomExamStore(
     adminPasswordWriter(record)
   }
 
+  // --- TeacherMessageRepository ---
+
+  override fun saveMessage(record: TeacherMessageRecord): TeacherMessageRecord {
+    val insertedSeq = dao.insertTeacherMessage(record.toEntity()).toInt()
+    return record.copy(messageSeq = insertedSeq)
+  }
+
+  override fun listMessagesForExam(examId: String): List<TeacherMessageRecord> =
+    dao.listTeacherMessagesForExam(examId).map { it.toDomain() }
+
+  override fun listAllMessages(): List<TeacherMessageRecord> =
+    dao.listAllTeacherMessages().map { it.toDomain() }
+
+  // --- HelpRequestRepository ---
+
+  override fun findByRequestId(requestId: String): HelpRequestRecord? =
+    dao.findHelpRequestById(requestId)?.toDomain()
+
+  override fun findOpenByStudent(examId: String, studentId: String): HelpRequestRecord? =
+    dao.findOpenHelpRequestByStudent(examId, studentId)?.toDomain()
+
+  override fun findLatestByStudent(examId: String, studentId: String): HelpRequestRecord? =
+    dao.findLatestHelpRequestByStudent(examId, studentId)?.toDomain()
+
+  override fun saveHelpRequest(record: HelpRequestRecord) {
+    dao.upsertHelpRequest(record.toEntity())
+  }
+
+  override fun listHelpRequestsForExam(examId: String): List<HelpRequestRecord> =
+    dao.listHelpRequestsForExam(examId).map { it.toDomain() }
+
+  override fun listAllHelpRequests(): List<HelpRequestRecord> =
+    dao.listAllHelpRequests().map { it.toDomain() }
+
+  override fun resolveAllOpenForExam(examId: String, resolvedAtMs: Long): Int =
+    dao.resolveAllOpenHelpRequestsForExam(examId, resolvedAtMs)
+
   // --- BackupSnapshotPort ---
 
   override fun exportAllAnswerEvents(): List<CommittedAnswerEvent> =
@@ -422,6 +471,12 @@ class RoomExamStore(
   override fun exportAllLifecycleEvents(): List<RecordedLifecycleEvent> =
     dao.listAllLifecycleEvents().map { it.toDomain() }
 
+  override fun exportAllTeacherMessages(): List<TeacherMessageRecord> =
+    dao.listAllTeacherMessages().map { it.toDomain() }
+
+  override fun exportAllHelpRequests(): List<HelpRequestRecord> =
+    dao.listAllHelpRequests().map { it.toDomain() }
+
   override fun replaceAllExamDataFromBackup(
     examDefinition: ExamDefinition?,
     runtimeState: ExamRuntimeState,
@@ -433,6 +488,8 @@ class RoomExamStore(
     auditEntries: List<AuditEntry>,
     alerts: List<TeacherAlert>,
     lifecycleEvents: List<RecordedLifecycleEvent>,
+    teacherMessages: List<TeacherMessageRecord>,
+    helpRequests: List<HelpRequestRecord>,
   ) {
     // Delete child tables before parents to satisfy PRAGMA foreign_keys = ON.
     dao.clearLifecycleEvents()
@@ -443,6 +500,8 @@ class RoomExamStore(
     dao.clearRoster()
     dao.clearAuditEntries()
     dao.clearAlerts()
+    dao.clearTeacherMessages()
+    dao.clearHelpRequests()
     dao.clearExamDefinition()
 
     if (examDefinition != null) {
@@ -486,6 +545,8 @@ class RoomExamStore(
     }
     alerts.forEach { dao.upsertAlert(it.toEntity()) }
     lifecycleEvents.forEach { dao.upsertLifecycleEvent(it.toEntity()) }
+    teacherMessages.sortedBy { it.messageSeq }.forEach { dao.insertTeacherMessage(it.toEntity()) }
+    helpRequests.forEach { dao.upsertHelpRequest(it.toEntity()) }
   }
 
   // --- SQLite WAL Lifecycle, Integrity Check, Checkpoint, Backup History ---
@@ -783,4 +844,47 @@ class RoomExamStore(
     expiresAtMs = expiresAtMs,
     revoked = revoked,
   )
+
+  private fun TeacherMessageEntity.toDomain() = TeacherMessageRecord(
+    messageSeq = messageSeq,
+    examId = examId,
+    targetType = MessageTargetType.valueOf(targetType),
+    targetSection = targetSection,
+    targetStudentId = targetStudentId,
+    text = text,
+    severity = MessageSeverity.valueOf(severity),
+    sentAtMs = sentAtMs,
+  )
+
+  private fun TeacherMessageRecord.toEntity() = TeacherMessageEntity(
+    messageSeq = messageSeq,
+    examId = examId,
+    targetType = targetType.name,
+    targetSection = targetSection,
+    targetStudentId = targetStudentId,
+    text = text,
+    severity = severity.name,
+    sentAtMs = sentAtMs,
+  )
+
+  private fun HelpRequestEntity.toDomain() = HelpRequestRecord(
+    requestId = requestId,
+    studentId = studentId,
+    examId = examId,
+    kind = HelpRequestKind.valueOf(kind),
+    status = HelpRequestStatus.valueOf(status),
+    createdAtMs = createdAtMs,
+    resolvedAtMs = resolvedAtMs,
+  )
+
+  private fun HelpRequestRecord.toEntity() = HelpRequestEntity(
+    requestId = requestId,
+    studentId = studentId,
+    examId = examId,
+    kind = kind.name,
+    status = status.name,
+    createdAtMs = createdAtMs,
+    resolvedAtMs = resolvedAtMs,
+  )
 }
+

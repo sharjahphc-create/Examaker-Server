@@ -32,6 +32,7 @@ object TeacherDashboardBuilder {
     nowMs: Long,
     disconnectThresholdMs: Long,
     sectionFilter: String? = null,
+    openHelpRequestCount: Int = 0,
   ): LiveDashboardSummary {
     val allSections = roster.map { it.section.trim() }
       .filter { it.isNotEmpty() }
@@ -245,6 +246,7 @@ object TeacherDashboardBuilder {
       disconnectedCount = disconnectedCount,
       notLoggedInCount = notLoggedInCount,
       needsReviewCount = sortedNeedsReview.size,
+      openHelpRequestCount = openHelpRequestCount,
       plainStatusLine = plainStatusLine,
       sections = allSections,
       needsReview = sortedNeedsReview,

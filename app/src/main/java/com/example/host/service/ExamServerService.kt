@@ -28,6 +28,9 @@ import com.example.host.persistence.RoomExamStore
 import com.example.host.power.HostPowerLockManager
 import com.example.host.power.HostReadinessProbe
 import com.example.host.power.PowerLockState
+import com.example.host.review.AndroidPdfReviewRenderer
+import com.example.host.review.ReviewExportManager
+import com.example.host.review.SectionZipExportResult
 import com.example.host.server.ExamHttpServer
 import com.example.host.server.LiveWebSocketHub
 import com.example.host.server.TransportMode
@@ -55,12 +58,19 @@ import com.exammaker.engine.teacher.ConfigureExamRequest
 import com.exammaker.engine.teacher.ExamQuestionnaireParser
 import com.exammaker.engine.teacher.ExamResultsReport
 import com.exammaker.engine.teacher.GeneratedStudentPin
+import com.exammaker.engine.teacher.HelpRequestRow
 import com.exammaker.engine.teacher.LiveDashboardSummary
 import com.exammaker.engine.teacher.MakeUpExamRequest
+import com.exammaker.engine.teacher.QuestionCsvImportRequest
+import com.exammaker.engine.teacher.QuestionCsvImportResult
+import com.exammaker.engine.teacher.QuestionCsvParser
 import com.exammaker.engine.teacher.RegradeRequest
 import com.exammaker.engine.teacher.RosterCsvImportRequest
+import com.exammaker.engine.teacher.StudentReview
+import com.exammaker.engine.teacher.TeacherMessageCreate
 import com.exammaker.engine.teacher.TeacherTemplates
 import java.io.ByteArrayOutputStream
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -133,6 +143,16 @@ data class ServerStatusSnapshot(
   val teacherActionMessage: String? = null,
   val teacherErrorMessage: String? = null,
   val lastGeneratedPins: List<GeneratedStudentPin> = emptyList(),
+  // Tier 1 — Review, Broadcast Messages, Help Requests & Question CSV Import
+  val openHelpRequests: List<HelpRequestRow> = emptyList(),
+  val lastBroadcastResult: String? = null,
+  val activeStudentReview: StudentReview? = null,
+  val reviewIncludeCorrectAnswers: Boolean = false,
+  val reviewIncludeScore: Boolean = false,
+  val cachedReviewPdfPath: String? = null,
+  val zipExportProgress: Pair<Int, Int>? = null,
+  val lastZipExportResult: SectionZipExportResult? = null,
+  val pendingQuestionCsvPreview: QuestionCsvImportResult? = null,
 )
 
 /**
@@ -169,6 +189,11 @@ object HostController {
    */
   @Volatile
   private var inMemoryAutoBackupPassphrase: String? = null
+
+  @Volatile
+  private var pendingQuestionCsvRawText: String? = null
+
+  val pdfRenderer: AndroidPdfReviewRenderer = AndroidPdfReviewRenderer()
 
   private class ContextBoundReceiptKeyProvider : ReceiptKeyProvider {
     @Volatile
@@ -609,6 +634,7 @@ object HostController {
     }
     activeAdminToken = null
     inMemoryAutoBackupPassphrase = null
+    pendingQuestionCsvRawText = null
     _status.value = _status.value.copy(
       isTeacherUnlocked = false,
       hasAutoBackupPassphrase = false,
@@ -618,6 +644,15 @@ object HostController {
       lastGeneratedPins = emptyList(),
       teacherActionMessage = null,
       teacherErrorMessage = null,
+      openHelpRequests = emptyList(),
+      lastBroadcastResult = null,
+      activeStudentReview = null,
+      reviewIncludeCorrectAnswers = false,
+      reviewIncludeScore = false,
+      cachedReviewPdfPath = null,
+      zipExportProgress = null,
+      lastZipExportResult = null,
+      pendingQuestionCsvPreview = null,
     )
   }
 
@@ -642,6 +677,7 @@ object HostController {
     val normalizedSection = sectionFilter?.trim()?.takeIf { it.isNotEmpty() }
     val dashboard = runCatching { eng.getLiveDashboard(token, normalizedSection) }.getOrNull()
     val results = runCatching { eng.getResultsReport(token, normalizedSection) }.getOrNull()
+    val helpList = runCatching { eng.listHelpRequests(token, "OPEN").requests }.getOrElse { emptyList() }
     val current = _status.value
     val nextJoinCode = dashboard?.joinCode ?: current.pairingJoinCode
     val nextExamStatus = dashboard?.examStatus ?: current.examStatus
@@ -651,6 +687,7 @@ object HostController {
         examStatus = nextExamStatus,
         dashboardSummary = dashboard,
         resultsReport = results,
+        openHelpRequests = helpList,
         selectedSectionFilter = normalizedSection,
         teacherActionMessage = actionMessage,
         teacherErrorMessage = errorMessage,
@@ -835,6 +872,193 @@ object HostController {
 
   fun clearTeacherMessages() {
     _status.value = _status.value.copy(teacherActionMessage = null, teacherErrorMessage = null)
+  }
+
+  // -------------------------------------------------------------------------
+  // Tier 1 — Review & PDF/ZIP, Broadcast Messages, Help Requests, Question CSV
+  // -------------------------------------------------------------------------
+
+  fun sendTeacherMessage(context: Context, request: TeacherMessageCreate): Boolean =
+    runTeacherAction(context) { eng, token ->
+      val sent = eng.sendTeacherMessage(token, request)
+      val resultLine = "Sent to ${sent.recipientCount} student${if (sent.recipientCount == 1) "" else "s"}"
+      _status.value = _status.value.copy(lastBroadcastResult = resultLine)
+      refreshTeacherSnapshotsInternal(actionMessage = resultLine)
+    }
+
+  fun resolveHelpRequest(context: Context, requestId: String): Boolean =
+    runTeacherAction(context) { eng, token ->
+      val resolved = eng.resolveHelpRequest(token, requestId)
+      refreshTeacherSnapshotsInternal(
+        actionMessage = "Resolved help request for ${resolved.displayName}.",
+      )
+    }
+
+  fun loadStudentReview(
+    context: Context,
+    studentId: String,
+    includeCorrectAnswers: Boolean = false,
+    includeScore: Boolean = false,
+  ): Boolean = runTeacherAction(context) { eng, token ->
+    val review = eng.getStudentReview(
+      adminToken = token,
+      studentId = studentId,
+      includeCorrectAnswers = includeCorrectAnswers,
+      includeScore = includeScore,
+    )
+    ReviewExportManager.cleanupCachedReviewPdfs(context.applicationContext)
+    _status.value = _status.value.copy(
+      activeStudentReview = review,
+      reviewIncludeCorrectAnswers = includeCorrectAnswers,
+      reviewIncludeScore = includeScore,
+      cachedReviewPdfPath = null,
+      teacherErrorMessage = null,
+    )
+  }
+
+  fun closeStudentReview(context: Context) {
+    ReviewExportManager.cleanupCachedReviewPdfs(context.applicationContext)
+    _status.value = _status.value.copy(
+      activeStudentReview = null,
+      reviewIncludeCorrectAnswers = false,
+      reviewIncludeScore = false,
+      cachedReviewPdfPath = null,
+    )
+  }
+
+  fun createReviewPdfForActiveStudent(context: Context): File? {
+    val review = _status.value.activeStudentReview ?: return null
+    return try {
+      ReviewExportManager.cleanupCachedReviewPdfs(context.applicationContext)
+      val file = ReviewExportManager.createCachedReviewPdf(
+        context = context.applicationContext,
+        review = review,
+        renderer = pdfRenderer,
+      )
+      _status.value = _status.value.copy(
+        cachedReviewPdfPath = file.absolutePath,
+        teacherActionMessage = "Created PDF for ${review.displayName} (${file.length()} bytes).",
+        teacherErrorMessage = null,
+      )
+      file
+    } catch (e: Exception) {
+      _status.value = _status.value.copy(
+        teacherErrorMessage = e.message ?: "Unable to create student review PDF.",
+      )
+      null
+    }
+  }
+
+  fun cleanupCachedReviewPdfs(context: Context) {
+    ReviewExportManager.cleanupCachedReviewPdfs(context.applicationContext)
+    _status.value = _status.value.copy(cachedReviewPdfPath = null)
+  }
+
+  fun exportSectionReviewsZipToUri(
+    context: Context,
+    uri: Uri,
+    sectionFilter: String?,
+    includeCorrectAnswers: Boolean = false,
+    includeScore: Boolean = false,
+  ): Boolean = runTeacherAction(context) { eng, token ->
+    val dashboard = eng.getLiveDashboard(token, sectionFilter)
+    val label = sectionFilter?.takeIf { it.isNotBlank() } ?: "All_Sections"
+    val students = dashboard.students.map { it.studentId to it.displayName }
+    _status.value = _status.value.copy(
+      zipExportProgress = 0 to students.size,
+      lastZipExportResult = null,
+    )
+    try {
+      val result = ReviewExportManager.exportSectionZipToUri(
+        context = context.applicationContext,
+        destinationUri = uri,
+        sectionLabel = label,
+        students = students,
+        reviewProvider = { sid ->
+          try {
+            eng.getStudentReview(
+              adminToken = token,
+              studentId = sid,
+              includeCorrectAnswers = includeCorrectAnswers,
+              includeScore = includeScore,
+            )
+          } catch (_: EngineException) {
+            null
+          }
+        },
+        renderer = pdfRenderer,
+        onProgress = { done, total ->
+          _status.value = _status.value.copy(zipExportProgress = done to total)
+        },
+      )
+      _status.value = _status.value.copy(
+        zipExportProgress = null,
+        lastZipExportResult = result,
+      )
+      refreshTeacherSnapshotsInternal(
+        actionMessage = "Exported ${result.exportedCount} PDF(s) to ZIP (skipped ${result.skippedStudents.size} without submission).",
+      )
+    } finally {
+      _status.value = _status.value.copy(zipExportProgress = null)
+    }
+  }
+
+  fun exportQuestionCsvTemplateToUri(context: Context, uri: Uri): Boolean =
+    runTeacherAction(context) { eng, token ->
+      val csv = eng.getQuestionCsvTemplate(token)
+      val out = context.applicationContext.contentResolver.openOutputStream(uri, "wt")
+        ?: throw IllegalStateException("Could not open destination file for question CSV template.")
+      out.use { stream ->
+        stream.write(csv.toByteArray(Charsets.UTF_8))
+        stream.flush()
+      }
+      refreshTeacherSnapshotsInternal(
+        actionMessage = "Questions CSV template saved. Edit it, then tap Import Questions CSV.",
+      )
+    }
+
+  fun dryRunQuestionCsvFromUri(context: Context, uri: Uri): Boolean =
+    runTeacherAction(context) { eng, token ->
+      val csvBytes = readBoundedUriBytes(
+        context = context,
+        uri = uri,
+        maxBytes = QuestionCsvParser.MAX_CSV_BYTES,
+        label = "Question CSV file",
+      )
+      val csvText = csvBytes.toString(Charsets.UTF_8)
+      val preview = eng.importQuestionsCsv(
+        adminToken = token,
+        request = QuestionCsvImportRequest(csvText = csvText, dryRun = true),
+      )
+      pendingQuestionCsvRawText = if (preview.errors.isEmpty()) csvText else null
+      _status.value = _status.value.copy(
+        pendingQuestionCsvPreview = preview,
+        teacherErrorMessage = null,
+      )
+    }
+
+  fun confirmQuestionCsvImport(context: Context): Boolean {
+    val rawCsv = pendingQuestionCsvRawText ?: return false
+    return runTeacherAction(context) { eng, token ->
+      val result = eng.importQuestionsCsv(
+        adminToken = token,
+        request = QuestionCsvImportRequest(csvText = rawCsv, dryRun = false),
+      )
+      pendingQuestionCsvRawText = null
+      _status.value = _status.value.copy(pendingQuestionCsvPreview = null)
+      if (result.errors.isEmpty()) {
+        refreshTeacherSnapshotsInternal(
+          actionMessage = "Imported ${result.importedCount} question(s) from CSV.",
+        )
+      } else {
+        _status.value = _status.value.copy(pendingQuestionCsvPreview = result)
+      }
+    }
+  }
+
+  fun dismissQuestionCsvPreview() {
+    pendingQuestionCsvRawText = null
+    _status.value = _status.value.copy(pendingQuestionCsvPreview = null)
   }
 
   private fun runTeacherAction(
@@ -1123,6 +1347,7 @@ class ExamServerService : Service() {
             isDebugBuild = BuildConfig.DEBUG,
             tlsCertificateProvider = HostController.tlsProvider(),
             liveHub = HostController.liveHub,
+            reviewPdfRenderer = HostController.pdfRenderer,
           ).also {
             it.start(host = bindHost, port = port, mode = TransportMode.HTTPS_TLS)
           }

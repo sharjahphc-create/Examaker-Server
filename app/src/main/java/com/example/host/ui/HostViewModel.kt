@@ -13,6 +13,7 @@ import com.example.host.service.HostController
 import com.example.host.service.HostRuntimeState
 import com.example.host.service.ServerStatusSnapshot
 import com.example.host.certification.DeviceCertificationBenchmark
+import com.example.host.review.SectionZipExportResult
 import com.exammaker.engine.backup.RecoveryReport
 import com.exammaker.engine.certification.AcceptanceChecklistScenarioId
 import com.exammaker.engine.certification.AcceptanceScenarioResult
@@ -27,9 +28,14 @@ import com.exammaker.engine.readiness.HostReadinessReport
 import com.exammaker.engine.teacher.ConfigureExamRequest
 import com.exammaker.engine.teacher.ExamResultsReport
 import com.exammaker.engine.teacher.GeneratedStudentPin
+import com.exammaker.engine.teacher.HelpRequestRow
 import com.exammaker.engine.teacher.LiveDashboardSummary
 import com.exammaker.engine.teacher.MakeUpExamRequest
+import com.exammaker.engine.teacher.QuestionCsvImportResult
 import com.exammaker.engine.teacher.RegradeRequest
+import com.exammaker.engine.teacher.StudentReview
+import com.exammaker.engine.teacher.TeacherMessageCreate
+import java.io.File
 import java.net.URL
 import java.security.SecureRandom
 import java.security.cert.CertificateException
@@ -97,6 +103,16 @@ data class HostUiState(
   val isDiagnosticRunning: Boolean = false,
   val certificationChecklist: List<AcceptanceScenarioResult> = CertificationEvaluator.defaultAcceptanceChecklist(),
   val certificationStatusMessage: String? = null,
+  // Tier 1 — Student Review, Broadcast Messages, Help Requests & Question CSV Import
+  val openHelpRequests: List<HelpRequestRow> = emptyList(),
+  val lastBroadcastResult: String? = null,
+  val activeStudentReview: StudentReview? = null,
+  val reviewIncludeCorrectAnswers: Boolean = false,
+  val reviewIncludeScore: Boolean = false,
+  val cachedReviewPdfPath: String? = null,
+  val zipExportProgress: Pair<Int, Int>? = null,
+  val lastZipExportResult: SectionZipExportResult? = null,
+  val pendingQuestionCsvPreview: QuestionCsvImportResult? = null,
 )
 
 private data class HostBusyFlags(
@@ -395,6 +411,93 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     HostController.clearTeacherMessages()
   }
 
+  // --- Tier 1 Teacher Actions ---
+
+  fun sendTeacherMessage(request: TeacherMessageCreate) {
+    runTeacherTask { HostController.sendTeacherMessage(getApplication(), request) }
+  }
+
+  fun resolveHelpRequest(requestId: String) {
+    runTeacherTask { HostController.resolveHelpRequest(getApplication(), requestId) }
+  }
+
+  fun openStudentReview(
+    studentId: String,
+    includeCorrectAnswers: Boolean = false,
+    includeScore: Boolean = false,
+  ) {
+    runTeacherTask {
+      HostController.loadStudentReview(
+        context = getApplication(),
+        studentId = studentId,
+        includeCorrectAnswers = includeCorrectAnswers,
+        includeScore = includeScore,
+      )
+    }
+  }
+
+  fun closeStudentReview() {
+    viewModelScope.launch(Dispatchers.IO) {
+      HostController.closeStudentReview(getApplication())
+    }
+  }
+
+  fun createActiveReviewPdf(onPdfReady: (File) -> Unit = {}) {
+    viewModelScope.launch {
+      isTeacherBusy.value = true
+      val file = withContext(Dispatchers.Default) {
+        HostController.createReviewPdfForActiveStudent(getApplication())
+      }
+      isTeacherBusy.value = false
+      if (file != null) {
+        onPdfReady(file)
+      }
+    }
+  }
+
+  fun cleanupCachedReviewPdfs() {
+    viewModelScope.launch(Dispatchers.IO) {
+      HostController.cleanupCachedReviewPdfs(getApplication())
+    }
+  }
+
+  fun onExportSectionZipSelected(
+    uri: Uri,
+    sectionFilter: String?,
+    includeCorrectAnswers: Boolean = false,
+    includeScore: Boolean = false,
+  ) {
+    viewModelScope.launch {
+      isTeacherBusy.value = true
+      withContext(Dispatchers.Default) {
+        HostController.exportSectionReviewsZipToUri(
+          context = getApplication(),
+          uri = uri,
+          sectionFilter = sectionFilter,
+          includeCorrectAnswers = includeCorrectAnswers,
+          includeScore = includeScore,
+        )
+      }
+      isTeacherBusy.value = false
+    }
+  }
+
+  fun onExportQuestionCsvTemplateSelected(uri: Uri) {
+    runTeacherTask { HostController.exportQuestionCsvTemplateToUri(getApplication(), uri) }
+  }
+
+  fun onQuestionCsvSelected(uri: Uri) {
+    runTeacherTask { HostController.dryRunQuestionCsvFromUri(getApplication(), uri) }
+  }
+
+  fun confirmQuestionCsvImport() {
+    runTeacherTask { HostController.confirmQuestionCsvImport(getApplication()) }
+  }
+
+  fun dismissQuestionCsvPreview() {
+    HostController.dismissQuestionCsvPreview()
+  }
+
   private fun runTeacherTask(block: () -> Unit) {
     viewModelScope.launch {
       isTeacherBusy.value = true
@@ -589,6 +692,15 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       isDiagnosticRunning = cert.isRunning,
       certificationChecklist = cert.checklist,
       certificationStatusMessage = cert.statusMessage,
+      openHelpRequests = snapshot.openHelpRequests,
+      lastBroadcastResult = snapshot.lastBroadcastResult,
+      activeStudentReview = snapshot.activeStudentReview,
+      reviewIncludeCorrectAnswers = snapshot.reviewIncludeCorrectAnswers,
+      reviewIncludeScore = snapshot.reviewIncludeScore,
+      cachedReviewPdfPath = snapshot.cachedReviewPdfPath,
+      zipExportProgress = snapshot.zipExportProgress,
+      lastZipExportResult = snapshot.lastZipExportResult,
+      pendingQuestionCsvPreview = snapshot.pendingQuestionCsvPreview,
     )
   }
 

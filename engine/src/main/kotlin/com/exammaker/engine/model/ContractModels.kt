@@ -1,5 +1,7 @@
 package com.exammaker.engine.model
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -185,11 +187,16 @@ data class HeartbeatRequest(
   val lastKnownSequence: Int,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class HeartbeatResponse(
   val serverTimeMs: Long,
   val examStatus: ExamStatus,
   val studentDeadlineMs: Long? = null,
+  @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+  val latestMessageSeq: Int = 0,
+  @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+  val helpRequestOpen: Boolean = false,
 )
 
 @Serializable
@@ -249,6 +256,36 @@ data class LifecycleEvent(
 @Serializable
 data class LifecycleBatchRequest(
   val events: List<LifecycleEvent>,
+)
+
+@Serializable
+data class StudentMessageItem(
+  val messageSeq: Int,
+  val text: String,
+  val severity: MessageSeverity,
+  val sentAtMs: Long,
+)
+
+@Serializable
+data class StudentMessagesResponse(
+  val messages: List<StudentMessageItem>,
+  val latestMessageSeq: Int,
+  val hasMore: Boolean,
+)
+
+@Serializable
+data class HelpRequestCreateRequest(
+  val requestId: String,
+  val kind: HelpRequestKind,
+)
+
+@Serializable
+data class StudentHelpRequestResponse(
+  val requestId: String,
+  val kind: HelpRequestKind,
+  val status: HelpRequestStatus,
+  val createdAtMs: Long,
+  val resolvedAtMs: Long? = null,
 )
 
 @Serializable

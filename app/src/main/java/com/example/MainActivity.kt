@@ -20,16 +20,21 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.host.backup.SafBackupManager
 import com.example.host.power.HostReadinessProbe
+import com.example.host.review.ReviewExportManager
 import com.example.host.ui.CertificationCallbacks
 import com.example.host.ui.HostAppShell
 import com.example.host.ui.HostViewModel
 import com.example.host.ui.TeacherCallbacks
 import com.example.ui.theme.ExamMakerHostTheme
+import com.exammaker.engine.teacher.QuestionCsvParser
 import com.exammaker.engine.teacher.TeacherTemplates
+import java.io.File
 
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    // Clean up any leftover temporary student review PDFs on app startup.
+    runCatching { ReviewExportManager.cleanupCachedReviewPdfs(applicationContext) }
     enableEdgeToEdge()
     setContent {
       ExamMakerHostTheme {
@@ -41,6 +46,9 @@ class MainActivity : ComponentActivity() {
           mutableStateOf(checkNotificationPermission(context))
         }
         var pendingBackupPassphrase by remember { mutableStateOf("") }
+        var pendingZipSection by remember { mutableStateOf<String?>(null) }
+        var pendingZipIncludeCorrect by remember { mutableStateOf(false) }
+        var pendingZipIncludeScore by remember { mutableStateOf(false) }
 
         val permissionLauncher = rememberLauncherForActivityResult(
           contract = ActivityResultContracts.RequestPermission(),
@@ -133,6 +141,44 @@ class MainActivity : ComponentActivity() {
           }
         }
 
+        val importQuestionCsvLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.OpenDocument(),
+        ) { sourceUri ->
+          if (sourceUri != null) {
+            hostViewModel.onQuestionCsvSelected(sourceUri)
+          }
+        }
+
+        val exportQuestionCsvTemplateLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.CreateDocument("text/csv"),
+        ) { targetUri ->
+          if (targetUri != null) {
+            hostViewModel.onExportQuestionCsvTemplateSelected(targetUri)
+          }
+        }
+
+        val exportSectionZipLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.CreateDocument("application/zip"),
+        ) { targetUri ->
+          val section = pendingZipSection
+          val includeCorrect = pendingZipIncludeCorrect
+          val includeScore = pendingZipIncludeScore
+          if (targetUri != null) {
+            hostViewModel.onExportSectionZipSelected(
+              uri = targetUri,
+              sectionFilter = section,
+              includeCorrectAnswers = includeCorrect,
+              includeScore = includeScore,
+            )
+          }
+        }
+
+        val shareReviewPdfLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.StartActivityForResult(),
+        ) {
+          hostViewModel.cleanupCachedReviewPdfs()
+        }
+
         HostAppShell(
           state = uiState,
           needsNotificationPermission = !hasNotificationPermission,
@@ -186,12 +232,22 @@ class MainActivity : ComponentActivity() {
                 arrayOf("application/json", "text/plain", "*/*"),
               )
             },
+            onImportQuestionCsv = {
+              importQuestionCsvLauncher.launch(
+                arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*"),
+              )
+            },
             onDownloadExamTemplate = {
               exportExamTemplateLauncher.launch(TeacherTemplates.DEFAULT_EXAM_TEMPLATE_FILENAME)
             },
             onDownloadRosterTemplate = {
               exportRosterTemplateLauncher.launch(TeacherTemplates.DEFAULT_ROSTER_TEMPLATE_FILENAME)
             },
+            onDownloadQuestionCsvTemplate = {
+              exportQuestionCsvTemplateLauncher.launch(QuestionCsvParser.DEFAULT_TEMPLATE_FILENAME)
+            },
+            onConfirmQuestionCsvImport = hostViewModel::confirmQuestionCsvImport,
+            onDismissQuestionCsvPreview = hostViewModel::dismissQuestionCsvPreview,
             onExtendStudentDeadline = hostViewModel::extendStudentDeadline,
             onApproveReplacement = hostViewModel::approveSessionReplacement,
             onUnlockStudent = hostViewModel::unlockStudentAccount,
@@ -205,6 +261,35 @@ class MainActivity : ComponentActivity() {
             onCreateMakeUpExam = hostViewModel::createMakeUpExam,
             onDismissGeneratedPins = hostViewModel::dismissGeneratedPins,
             onClearTeacherMessages = hostViewModel::clearTeacherMessages,
+            onSendTeacherMessage = hostViewModel::sendTeacherMessage,
+            onResolveHelpRequest = hostViewModel::resolveHelpRequest,
+            onOpenStudentReview = hostViewModel::openStudentReview,
+            onCloseStudentReview = hostViewModel::closeStudentReview,
+            onCreateReviewPdf = { hostViewModel.createActiveReviewPdf() },
+            onShareActiveReviewPdf = { review ->
+              val chooserTitle = context.getString(R.string.review_share_chooser_title)
+              val existingFile = uiState.cachedReviewPdfPath?.let { File(it) }?.takeIf { it.exists() }
+              if (existingFile != null) {
+                val intent = ReviewExportManager.buildShareIntent(context, existingFile, review, chooserTitle)
+                shareReviewPdfLauncher.launch(intent)
+              } else {
+                hostViewModel.createActiveReviewPdf { createdFile ->
+                  val intent = ReviewExportManager.buildShareIntent(context, createdFile, review, chooserTitle)
+                  shareReviewPdfLauncher.launch(intent)
+                }
+              }
+            },
+            onCleanupReviewPdfs = hostViewModel::cleanupCachedReviewPdfs,
+            onExportSectionZip = { section, includeCorrect, includeScore ->
+              pendingZipSection = section
+              pendingZipIncludeCorrect = includeCorrect
+              pendingZipIncludeScore = includeScore
+              val secSlug = (section ?: "all_sections")
+                .lowercase()
+                .filter { it.isLetterOrDigit() || it == '_' }
+                .ifBlank { "section" }
+              exportSectionZipLauncher.launch("exammaker_reviews_${secSlug}.zip")
+            },
           ),
           certificationCallbacks = CertificationCallbacks(
             onRunDiagnosticBenchmark = hostViewModel::runOnDeviceDiagnosticBenchmark,

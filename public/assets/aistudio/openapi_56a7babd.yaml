@@ -1,0 +1,994 @@
+# Changelog (0.3.0-draft) - Tier 1 release:
+# e) New POST /v1/help-request (+ GET): student asks the teacher for help. Idempotent by requestId;
+#    at most one OPEN request per student; no free text; rate limited.
+# f) New GET /v1/messages?after=<seq>: teacher messages (plain text, max 280 chars) visible to this
+#    student, in order. Heartbeat now returns `latestMessageSeq` and `helpRequestOpen` so clients can
+#    fetch messages and show help status even when the WebSocket is down.
+# g) x-websocket: new server->client message `teacher.message`.
+# (0.2.0 changes a-d are unchanged and listed below.)
+# Changelog (0.2.0-draft):
+# a) Sequence rule: `lastAcceptedSequence` means "highest sequence number consumed"
+#    (accepted OR terminally rejected). Terminal rejections (`REJECTED` after sequence match,
+#    `LATE_REJECTED`) consume their sequence number; only `SEQUENCE_GAP` (and pre-sequence
+#    client-bug metadata/exam/session mismatches) does not.
+# b) `AnswerAck`: added optional `originalStatus` (same enum as `status`) returned when
+#    `status` is `DUPLICATE` so duplicates of previously rejected events report their original outcome.
+# c) Error codes: added `FORBIDDEN` (HTTP 403, wrong token type). Wrong-token-type responses
+#    must use `FORBIDDEN` instead of `INVALID_CREDENTIALS`.
+# d) Client retry rule: clients must stop retrying events that receive `ACCEPTED`, `REJECTED`,
+#    `LATE_REJECTED`, or `DUPLICATE`, and must resend only after `SEQUENCE_GAP` from `expectedSequence`.
+openapi: 3.0.3
+info:
+  title: ExamMaker Student API
+  version: 0.3.0-draft
+  description: |
+    Student-facing API of the ExamMaker local exam server. **DRAFT / PROPOSED.**
+    Nothing here is implemented or tested. It follows `handover.md` (Revision 2)
+    and `DECISIONS.md`. Where this file and `DECISIONS.md` disagree, raise a
+    question in `QUESTIONS.md`; do not guess.
+
+    **Scope:** student routes only. Teacher/admin routes use a separate token
+    type and are NOT defined here (see `x-teacher-api-todo`). Student tokens
+    must never be accepted on teacher routes.
+
+    **Transport:** HTTPS (TLS 1.2+) for REST and WSS for live events. The
+    client pins the server certificate by SPKI SHA-256 fingerprint delivered in
+    the QR code (`DECISIONS.md` Q2). Tokens and PINs never appear in URLs.
+
+    **Time:** all timestamps are Unix epoch milliseconds (integer). The server
+    clock is authoritative. Clients derive the countdown from `serverTimeMs`
+    plus a monotonic local clock.
+
+    **API version:** integer. `apiVersion` = 1 for this draft.
+
+    **Secrecy:** answer keys and grading data are never sent to clients before
+    authorized release.
+servers:
+  - url: https://{host}:{port}
+    variables:
+      host:
+        default: 192.168.1.20
+      port:
+        default: '8443'
+security:
+  - studentBearer: []
+tags:
+  - name: Discovery
+  - name: Session
+  - name: Exam
+  - name: Answers
+  - name: Submission
+  - name: Diagnostics
+  - name: Messages
+  - name: Help
+
+paths:
+  /v1/hello:
+    get:
+      tags: [Discovery]
+      summary: Version negotiation (no authentication)
+      description: |
+        Returns only what is needed to decide compatibility. No student data.
+        Compatible if and only if
+        `CLIENT_API_VERSION >= minClientApiVersion` AND
+        `apiVersion >= MIN_SERVER_API_VERSION`.
+      security: []
+      responses:
+        '200':
+          description: Server hello
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hello'
+              example:
+                apiVersion: 1
+                minClientApiVersion: 1
+                serverName: Room 12 Exam Server
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/login:
+    post:
+      tags: [Session]
+      summary: Log in with roster student ID and PIN
+      description: |
+        Binds a session to the roster entry (not the device). Creates a session
+        in `identityConfirmed = false` state; the exam payload is not available
+        until the student confirms identity (`/v1/session/confirm`).
+        Failed attempts are rate-limited per student and per device, then
+        temporarily locked (`ACCOUNT_LOCKED`). One active session per student:
+        a second login is rejected unless the teacher approves replacement.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              joinCode: K7M2QX
+              studentId: S1001
+              pin: '482915'
+              clientApiVersion: 1
+              appVersion: 0.1.0
+      responses:
+        '200':
+          description: Session created, identity not yet confirmed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '426':
+          $ref: '#/components/responses/UpgradeRequired'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/session/confirm:
+    post:
+      tags: [Session]
+      summary: Student confirms "Hi <name>, is this you?"
+      responses:
+        '200':
+          description: Identity confirmed; exam payload becomes available
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionState'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/session/not-me:
+    post:
+      tags: [Session]
+      summary: Student reports the roster name is not theirs
+      description: |
+        The server invalidates the session just created, locks login for that
+        `student_id` until the teacher clears the alert, raises a teacher alert,
+        and writes an audit event (`DECISIONS.md` Q5).
+      responses:
+        '204':
+          description: Session invalidated and student ID locked
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/session/state:
+    get:
+      tags: [Session]
+      summary: Resync after reconnect or app restart
+      description: |
+        Returns the server's accepted state so the client can reconcile its
+        local queue. Valid while the token is valid (`DECISIONS.md` Q6).
+      responses:
+        '200':
+          description: Current session state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionState'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/exam:
+    get:
+      tags: [Exam]
+      summary: Authorized exam payload for this student
+      description: |
+        Only after identity is confirmed and the exam is eligible. Questions and
+        options are returned already in this student's order when shuffling is
+        enabled; the server stores that order and returns the same order on
+        reconnect. Options are identified by `optionId`, never by position.
+        Never contains correct answers or grading keys.
+      responses:
+        '200':
+          description: Exam payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExamPayload'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/ExamStateError'
+
+  /v1/assets/{assetId}:
+    get:
+      tags: [Exam]
+      summary: Question image or other media
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 128
+      responses:
+        '200':
+          description: Binary content
+          content:
+            image/png: {}
+            image/jpeg: {}
+            image/webp: {}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/answers:
+    post:
+      tags: [Answers]
+      summary: Submit queued answer events (idempotent)
+      description: |
+        Events carry a per-session `sequenceNumber` starting at 1 and increasing
+        by exactly 1. `lastAcceptedSequence` is the highest sequence number
+        consumed (accepted OR terminally rejected).
+        - Unknown `eventId` with the expected sequence:
+          - Valid event: committed and accepted answer updated, advances
+            `lastAcceptedSequence`, returns `ACCEPTED`.
+          - Terminal rejection (invalid payload, unknown question, or late
+            `LATE_REJECTED`): stored in event log with its status without
+            modifying accepted answers, consumes its sequence number (advances
+            `lastAcceptedSequence`), and returns `REJECTED` or `LATE_REJECTED`.
+        - Known `eventId`: `DUPLICATE`, with `originalStatus` set to its stored
+          outcome (idempotent; no second record; does not advance sequence).
+        - Sequence ahead of expected: `SEQUENCE_GAP` with `expectedSequence`;
+          does NOT consume a sequence number, and the client resends from
+          `expectedSequence`.
+        - Clients must stop retrying events that receive `ACCEPTED`, `REJECTED`,
+          `LATE_REJECTED`, or `DUPLICATE`, and must resend only after
+          `SEQUENCE_GAP` starting from `expectedSequence`.
+        An acknowledgement is returned **only after the transaction is durably
+        committed**. Unacknowledged events stay queued on the client.
+        Limits (proposed): at most 50 events per request; at most 8 KB per
+        payload.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnswerBatchRequest'
+            example:
+              events:
+                - eventId: 0b9f6a52-3a4c-4f0e-9b8e-7d2c1e5f1a10
+                  examId: exam_math_q1
+                  sessionId: ses_7f3a
+                  questionId: q1
+                  sequenceNumber: 1
+                  clientTimestampMs: 1765526100000
+                  schemaVersion: 1
+                  payload:
+                    type: SINGLE_CHOICE
+                    selected: b
+      responses:
+        '200':
+          description: Per-event acknowledgements
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnswerBatchResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/ExamStateError'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/heartbeat:
+    post:
+      tags: [Session]
+      summary: Liveness and time sync
+      description: |
+        Sent every 10 seconds (server treats a student as disconnected after
+        30 seconds without one). Returns server time and exam status so the
+        client countdown follows pause, extension, and end.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HeartbeatRequest'
+      responses:
+        '200':
+          description: Server time and exam status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HeartbeatResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/submission:
+    post:
+      tags: [Submission]
+      summary: Final submission (idempotent)
+      description: |
+        Same `idempotencyKey` returns the same result and the same receipt.
+        Returns a signed receipt only after the final answer snapshot and
+        submission record are committed in one transaction. The client shows
+        "Submitted" only after verifying the receipt signature.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmissionRequest'
+      responses:
+        '200':
+          description: Submission recorded; receipt returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmissionResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/ExamStateError'
+    get:
+      tags: [Submission]
+      summary: Submission status (after drop, or after server finalization)
+      description: |
+        When the exam ends the server finalizes the student's last accepted
+        answers (`serverFinalized = true`); the client calls this to obtain the
+        receipt (`DECISIONS.md` Q10).
+      responses:
+        '200':
+          description: Current submission status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmissionResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/lifecycle-events:
+    post:
+      tags: [Diagnostics]
+      summary: Observable client events for teacher review
+      description: |
+        Events are shown to the teacher as "Needs review", never as proof of
+        misconduct. Idempotent by `eventId`. Do not send device identifiers,
+        location, or other unrelated data.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LifecycleBatchRequest'
+      responses:
+        '202':
+          description: Accepted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /v1/help-request:
+    post:
+      tags: [Help]
+      summary: Student asks the teacher for help
+      description: |
+        Idempotent by `requestId`. A student has at most one OPEN request:
+        a new request while one is open returns the existing one (200).
+        No free text, so no student can send abusive or private content
+        through this route. Rate limited (proposed: one new request per
+        30 seconds). The teacher sees it on the dashboard and resolves it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HelpRequestCreate'
+      responses:
+        '200':
+          description: Current help request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelpRequestStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    get:
+      tags: [Help]
+      summary: Latest help request of this student
+      responses:
+        '200':
+          description: Latest help request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelpRequestStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/messages:
+    get:
+      tags: [Messages]
+      summary: Teacher messages addressed to this student
+      description: |
+        Returns messages with `messageSeq` greater than `after`, in order
+        (at most 50 per call; call again while `hasMore` is true). Messages
+        are plain text, shown as a non-blocking banner, and must never
+        cover or disable screen protection. The client remembers the
+        highest `messageSeq` it has shown and never shows one twice.
+      parameters:
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Messages after the given sequence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessagesResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+x-websocket:
+  description: |
+    Live events over WSS at `GET /v1/live`. OpenAPI cannot model WebSockets, so
+    this block is normative documentation.
+  authentication: |
+    Upgrade request carries `Authorization: Bearer <sessionToken>` as a header.
+    Never place the token in the URL or query string.
+  serverToClientMessages:
+    - type: exam.status
+      fields: {status: "ACTIVE|PAUSED|ENDED", studentDeadlineMs: "integer", serverTimeMs: "integer"}
+    - type: time.sync
+      fields: {serverTimeMs: "integer"}
+    - type: session.revoked
+      fields: {reason: "TEACHER_RESET|REPLACED|EXAM_ENDED|NOT_ME"}
+    - type: teacher.message
+      fields: {messageSeq: "integer", text: "string (max 280)", severity: "INFO|WARNING", sentAtMs: "integer"}
+  rules:
+    - REST remains the source of truth. After any reconnect the client calls
+      `GET /v1/session/state` and resends unacknowledged events.
+    - WebSocket state alone is not proof the student is active; heartbeats are.
+    - Client reconnect uses exponential backoff from 1 s to 30 s with +/-20%
+      jitter.
+
+x-teacher-api-todo: |
+  Teacher/admin routes (roster import, exam control, pause/extend, student
+  recovery, results, export, audit verification) are defined in a separate
+  contract. They use a different token type and are not reachable with student
+  credentials (handover.md 9.4).
+
+x-open-questions:
+  - Late-answer rule after a student's deadline (grace window or reject).
+    The ack status `LATE_REJECTED` is reserved until decided
+    (handover.md 6.5 and Section 18).
+  - Exact limits (events per request, payload size, short-answer length).
+  - Canonicalization of `answersSha256Hex` must be confirmed by a shared test
+    vector on both client and server.
+
+x-test-vectors:
+  description: |
+    Known-answer vectors. TEST ONLY. The Ed25519 key below is derived from a
+    public seed (bytes 0..31) and must never be used outside tests. Server and
+    client implementations must both reproduce these values.
+  verificationCode:
+    joinCode: K7M2QX
+    fingerprintHex: a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90
+    expected: CZPR-PZS3
+  answersHash:
+    rule: |
+      Take final accepted answers, omit cleared ones, sort by questionId
+      ascending. For each, one line: questionId, a TAB, canonical payload JSON
+      (keys sorted alphabetically, no whitespace, UTF-8), then LF. SHA-256 of
+      all lines, lowercase hex.
+    input: |
+      q1<TAB>{"selected":"b","type":"SINGLE_CHOICE"}<LF>
+      q2<TAB>{"text":"Cairo","type":"SHORT_ANSWER"}<LF>
+    expected: bd67a918c3bcea577b42da08ea5c096d51d7f1394aec5fc04589b0a7e0be3b49
+  receiptSignature:
+    algorithm: Ed25519
+    seedBytes: 0x00..0x1f (32 bytes, ascending)
+    publicKeyBase64Url: A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg
+    signedString: |
+      exammaker-receipt-v1
+      rcpt_0001
+      exam_math_q1
+      S1001
+      sub_0001
+      1765526400000
+      bd67a918c3bcea577b42da08ea5c096d51d7f1394aec5fc04589b0a7e0be3b49
+    signedStringNote: Fields joined by LF, no trailing newline, UTF-8.
+    signatureBase64Url: 6o1CMjAOnnFCP6x4oge7wU35qjwh-iOrDFdlpPiZkrEjMBEJAVF9IQlTKn2QPQBdmG2ghvRvHImihmVC8zFfDA
+
+components:
+  securitySchemes:
+    studentBearer:
+      type: http
+      scheme: bearer
+      description: |
+        Random, exam-scoped, expiring, revocable session token returned by
+        `/v1/login`. The server stores only a hash of it. Valid only for
+        student routes.
+
+  schemas:
+    Hello:
+      type: object
+      required: [apiVersion, minClientApiVersion]
+      properties:
+        apiVersion: {type: integer, minimum: 1}
+        minClientApiVersion: {type: integer, minimum: 1}
+        serverName: {type: string, maxLength: 80}
+
+    LoginRequest:
+      type: object
+      required: [joinCode, studentId, pin, clientApiVersion]
+      properties:
+        joinCode: {type: string, minLength: 4, maxLength: 16}
+        studentId: {type: string, minLength: 1, maxLength: 64}
+        pin: {type: string, minLength: 4, maxLength: 16}
+        clientApiVersion: {type: integer, minimum: 1}
+        appVersion: {type: string, maxLength: 32}
+
+    LoginResponse:
+      type: object
+      required: [sessionId, sessionToken, tokenExpiresAtMs, student, exam, serverTimeMs, identityConfirmed, receiptPublicKey]
+      properties:
+        sessionId: {type: string}
+        sessionToken: {type: string, description: Never log or put in a URL.}
+        tokenExpiresAtMs: {type: integer, format: int64}
+        student:
+          type: object
+          required: [studentId, displayName]
+          properties:
+            studentId: {type: string}
+            displayName: {type: string, maxLength: 120}
+        exam:
+          type: object
+          required: [examId, title]
+          properties:
+            examId: {type: string}
+            title: {type: string, maxLength: 160}
+        serverTimeMs: {type: integer, format: int64}
+        identityConfirmed: {type: boolean}
+        receiptPublicKey:
+          type: string
+          description: Ed25519 public key, base64url, no padding. Same value as `pk` in the QR code.
+
+    SessionState:
+      type: object
+      required: [sessionId, examStatus, serverTimeMs, lastAcceptedSequence, identityConfirmed]
+      properties:
+        sessionId: {type: string}
+        identityConfirmed: {type: boolean}
+        examStatus: {$ref: '#/components/schemas/ExamStatus'}
+        serverTimeMs: {type: integer, format: int64}
+        studentDeadlineMs:
+          type: integer
+          format: int64
+          description: This student's personal deadline, including approved extensions.
+        lastAcceptedSequence:
+          type: integer
+          minimum: 0
+          description: Highest sequence number consumed (accepted OR terminally rejected) and durably committed.
+        acceptedAnswers:
+          type: array
+          items:
+            $ref: '#/components/schemas/AcceptedAnswer'
+        submission:
+          $ref: '#/components/schemas/SubmissionResult'
+
+    ExamStatus:
+      type: string
+      enum: [NOT_STARTED, ACTIVE, PAUSED, ENDED]
+
+    AcceptedAnswer:
+      type: object
+      required: [questionId, payload, updatedAtMs]
+      properties:
+        questionId: {type: string}
+        payload: {$ref: '#/components/schemas/AnswerPayload'}
+        updatedAtMs: {type: integer, format: int64}
+
+    ExamPayload:
+      type: object
+      required: [examId, title, questions, schemaVersion]
+      properties:
+        examId: {type: string}
+        title: {type: string}
+        schemaVersion: {type: integer, minimum: 1}
+        instructions: {type: string, maxLength: 4000}
+        questions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Question'
+
+    Question:
+      type: object
+      required: [questionId, type, prompt]
+      properties:
+        questionId: {type: string}
+        type: {$ref: '#/components/schemas/QuestionType'}
+        prompt: {type: string, maxLength: 4000}
+        points: {type: number, minimum: 0}
+        assetIds:
+          type: array
+          description: Images or media referenced by the prompt (`GET /v1/assets/{assetId}`).
+          items: {type: string}
+        options:
+          type: array
+          description: Present for SINGLE_CHOICE, MULTIPLE_SELECT, and TRUE_FALSE.
+          items:
+            $ref: '#/components/schemas/Option'
+
+    QuestionType:
+      type: string
+      enum: [SINGLE_CHOICE, MULTIPLE_SELECT, TRUE_FALSE, SHORT_ANSWER]
+
+    Option:
+      type: object
+      required: [optionId, text]
+      properties:
+        optionId: {type: string}
+        text: {type: string, maxLength: 1000}
+        assetId: {type: string}
+
+    AnswerPayload:
+      description: |
+        Provisional shapes (`DECISIONS.md` Q7, schemaVersion 1). Options are
+        referenced by `optionId`. `cleared: true` means the student removed
+        their answer; it is stored in history and the accepted answer becomes
+        empty. Never use an empty string to mean "cleared".
+      oneOf:
+        - $ref: '#/components/schemas/SingleChoicePayload'
+        - $ref: '#/components/schemas/MultipleSelectPayload'
+        - $ref: '#/components/schemas/TrueFalsePayload'
+        - $ref: '#/components/schemas/ShortAnswerPayload'
+      discriminator:
+        propertyName: type
+        mapping:
+          SINGLE_CHOICE: '#/components/schemas/SingleChoicePayload'
+          MULTIPLE_SELECT: '#/components/schemas/MultipleSelectPayload'
+          TRUE_FALSE: '#/components/schemas/TrueFalsePayload'
+          SHORT_ANSWER: '#/components/schemas/ShortAnswerPayload'
+
+    SingleChoicePayload:
+      type: object
+      required: [type]
+      properties:
+        type: {type: string, enum: [SINGLE_CHOICE]}
+        selected: {type: string}
+        cleared: {type: boolean}
+
+    MultipleSelectPayload:
+      type: object
+      required: [type]
+      properties:
+        type: {type: string, enum: [MULTIPLE_SELECT]}
+        selected:
+          type: array
+          items: {type: string}
+          uniqueItems: true
+        cleared: {type: boolean}
+
+    TrueFalsePayload:
+      type: object
+      required: [type]
+      properties:
+        type: {type: string, enum: [TRUE_FALSE]}
+        value: {type: boolean}
+        cleared: {type: boolean}
+
+    ShortAnswerPayload:
+      type: object
+      required: [type]
+      properties:
+        type: {type: string, enum: [SHORT_ANSWER]}
+        text: {type: string, maxLength: 5000}
+        cleared: {type: boolean}
+
+    AnswerEvent:
+      type: object
+      required: [eventId, examId, sessionId, questionId, sequenceNumber, clientTimestampMs, schemaVersion, payload]
+      properties:
+        eventId:
+          type: string
+          format: uuid
+          description: Idempotency key. Reuse the same value on every retry.
+        examId: {type: string}
+        sessionId: {type: string}
+        questionId: {type: string}
+        sequenceNumber: {type: integer, minimum: 1}
+        clientTimestampMs:
+          type: integer
+          format: int64
+          description: Diagnostics only. Never used for deadlines.
+        schemaVersion: {type: integer, minimum: 1}
+        payload: {$ref: '#/components/schemas/AnswerPayload'}
+
+    AnswerBatchRequest:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: {$ref: '#/components/schemas/AnswerEvent'}
+
+    AnswerAck:
+      type: object
+      required: [eventId, status]
+      properties:
+        eventId: {type: string, format: uuid}
+        status:
+          type: string
+          enum: [ACCEPTED, DUPLICATE, SEQUENCE_GAP, REJECTED, LATE_REJECTED]
+          description: |
+            Clients must stop retrying events that receive `ACCEPTED`,
+            `REJECTED`, `LATE_REJECTED`, or `DUPLICATE`, and must resend only
+            after `SEQUENCE_GAP` starting from `expectedSequence`.
+        originalStatus:
+          type: string
+          enum: [ACCEPTED, DUPLICATE, SEQUENCE_GAP, REJECTED, LATE_REJECTED]
+          description: |
+            Set when `status` is `DUPLICATE` to report the stored outcome of the
+            original event (for example `ACCEPTED`, `REJECTED`, or `LATE_REJECTED`).
+        expectedSequence:
+          type: integer
+          description: Set when status is SEQUENCE_GAP.
+        reason: {type: string}
+
+    AnswerBatchResponse:
+      type: object
+      required: [acks, lastAcceptedSequence, serverTimeMs]
+      properties:
+        acks:
+          type: array
+          items: {$ref: '#/components/schemas/AnswerAck'}
+        lastAcceptedSequence:
+          type: integer
+          minimum: 0
+          description: Highest sequence number consumed (accepted OR terminally rejected) and durably committed.
+        serverTimeMs: {type: integer, format: int64}
+
+    HeartbeatRequest:
+      type: object
+      required: [sessionId, lastKnownSequence]
+      properties:
+        sessionId: {type: string}
+        lastKnownSequence: {type: integer, minimum: 0}
+
+    HeartbeatResponse:
+      type: object
+      required: [serverTimeMs, examStatus]
+      properties:
+        serverTimeMs: {type: integer, format: int64}
+        examStatus: {$ref: '#/components/schemas/ExamStatus'}
+        studentDeadlineMs: {type: integer, format: int64}
+        latestMessageSeq:
+          type: integer
+          minimum: 0
+          description: Highest message sequence visible to this student. If greater than the last one shown, call `GET /v1/messages?after=`.
+        helpRequestOpen:
+          type: boolean
+          description: True while this student has an OPEN help request.
+
+    SubmissionRequest:
+      type: object
+      required: [sessionId, idempotencyKey]
+      properties:
+        sessionId: {type: string}
+        idempotencyKey: {type: string, format: uuid}
+
+    SubmissionResult:
+      type: object
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [NOT_SUBMITTED, SUBMITTED]
+        receipt: {$ref: '#/components/schemas/Receipt'}
+
+    Receipt:
+      type: object
+      required: [receiptVersion, receiptId, examId, studentId, submissionId, serverTimestampMs, answersSha256Hex, serverFinalized, signatureAlgorithm, signature]
+      description: |
+        The signature covers these fields in this order, UTF-8, joined by LF,
+        no trailing newline: `exammaker-receipt-v1`, `receiptId`, `examId`,
+        `studentId`, `submissionId`, `serverTimestampMs`, `answersSha256Hex`.
+        A receipt proves what the server accepted and when. It does not prove
+        who physically used the device. It contains no questions or answers.
+      properties:
+        receiptVersion: {type: string, enum: [exammaker-receipt-v1]}
+        receiptId: {type: string}
+        examId: {type: string}
+        studentId: {type: string}
+        submissionId: {type: string}
+        serverTimestampMs: {type: integer, format: int64}
+        answersSha256Hex:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        serverFinalized:
+          type: boolean
+          description: True when the server finalized at exam end instead of the student submitting.
+        signatureAlgorithm: {type: string, enum: [Ed25519]}
+        signature:
+          type: string
+          description: Ed25519 signature, base64url, no padding.
+      example:
+        receiptVersion: exammaker-receipt-v1
+        receiptId: rcpt_0001
+        examId: exam_math_q1
+        studentId: S1001
+        submissionId: sub_0001
+        serverTimestampMs: 1765526400000
+        answersSha256Hex: bd67a918c3bcea577b42da08ea5c096d51d7f1394aec5fc04589b0a7e0be3b49
+        serverFinalized: false
+        signatureAlgorithm: Ed25519
+        signature: 6o1CMjAOnnFCP6x4oge7wU35qjwh-iOrDFdlpPiZkrEjMBEJAVF9IQlTKn2QPQBdmG2ghvRvHImihmVC8zFfDA
+
+    LifecycleEvent:
+      type: object
+      required: [eventId, type, clientTimestampMs]
+      properties:
+        eventId: {type: string, format: uuid}
+        type:
+          type: string
+          enum: [APP_BACKGROUNDED, APP_FOREGROUNDED, SCREEN_PROTECTION_UNAVAILABLE, LOW_BATTERY, LOW_STORAGE]
+        clientTimestampMs: {type: integer, format: int64}
+        durationMs: {type: integer, minimum: 0}
+
+    LifecycleBatchRequest:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: {$ref: '#/components/schemas/LifecycleEvent'}
+
+    Error:
+      type: object
+      required: [code, message, retryable]
+      properties:
+        code:
+          type: string
+          enum:
+            - INVALID_CREDENTIALS
+            - FORBIDDEN
+            - ACCOUNT_LOCKED
+            - SESSION_EXISTS
+            - RATE_LIMITED
+            - SESSION_EXPIRED
+            - SESSION_REVOKED
+            - IDENTITY_NOT_CONFIRMED
+            - EXAM_NOT_STARTED
+            - EXAM_PAUSED
+            - EXAM_ENDED
+            - SEQUENCE_GAP
+            - PAYLOAD_TOO_LARGE
+            - VALIDATION_FAILED
+            - UNSUPPORTED_CLIENT_VERSION
+            - NOT_FOUND
+            - INTERNAL
+        message:
+          type: string
+          description: Plain language the client may show. No technical detail or secrets.
+        retryable: {type: boolean}
+        retryAfterMs: {type: integer, minimum: 0}
+        details:
+          type: object
+          additionalProperties: true
+
+    HelpRequestCreate:
+      type: object
+      required: [requestId, kind]
+      properties:
+        requestId: {type: string, format: uuid}
+        kind: {type: string, enum: [NEED_HELP, TECHNICAL_PROBLEM]}
+
+    HelpRequestStatus:
+      type: object
+      required: [requestId, kind, status, createdAtMs]
+      properties:
+        requestId: {type: string, format: uuid}
+        kind: {type: string, enum: [NEED_HELP, TECHNICAL_PROBLEM]}
+        status: {type: string, enum: [OPEN, RESOLVED]}
+        createdAtMs: {type: integer, format: int64}
+        resolvedAtMs: {type: integer, format: int64}
+
+    TeacherMessage:
+      type: object
+      required: [messageSeq, text, severity, sentAtMs]
+      properties:
+        messageSeq: {type: integer, minimum: 1}
+        text: {type: string, maxLength: 280, description: 'Plain text only. No links, markup, or attachments.'}
+        severity: {type: string, enum: [INFO, WARNING]}
+        sentAtMs: {type: integer, format: int64}
+
+    MessagesResponse:
+      type: object
+      required: [messages, latestMessageSeq, hasMore]
+      properties:
+        messages:
+          type: array
+          maxItems: 50
+          items: {$ref: '#/components/schemas/TeacherMessage'}
+        latestMessageSeq: {type: integer, minimum: 0}
+        hasMore: {type: boolean}
+
+  responses:
+    InvalidCredentials:
+      description: Wrong student ID or PIN, or ACCOUNT_LOCKED
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: INVALID_CREDENTIALS, message: Student ID or PIN is not correct., retryable: false}
+    Unauthorized:
+      description: Missing, expired, or revoked token (SESSION_EXPIRED, SESSION_REVOKED)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: SESSION_EXPIRED, message: Please sign in again., retryable: false}
+    Forbidden:
+      description: Not allowed (for example IDENTITY_NOT_CONFIRMED, or FORBIDDEN for wrong token type)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: FORBIDDEN, message: Access denied for this token type., retryable: false}
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Conflict:
+      description: Conflict (for example SESSION_EXISTS; teacher approval needed to replace)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    ExamStateError:
+      description: Exam is not accepting this request (EXAM_NOT_STARTED, EXAM_PAUSED, EXAM_ENDED, SEQUENCE_GAP)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    UpgradeRequired:
+      description: Client version not supported (UNSUPPORTED_CLIENT_VERSION)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: UNSUPPORTED_CLIENT_VERSION, message: Please update ExamMaker before joining., retryable: false}
+    PayloadTooLarge:
+      description: Request or payload exceeds limits
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    ValidationFailed:
+      description: Payload failed validation
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    RateLimited:
+      description: Too many requests; honor `Retry-After` / `retryAfterMs`
+      headers:
+        Retry-After:
+          schema: {type: integer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}

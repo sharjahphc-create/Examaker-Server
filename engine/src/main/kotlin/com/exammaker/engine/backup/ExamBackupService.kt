@@ -65,9 +65,13 @@ class ExamBackupService(
       val alerts = teacherAlertRepository.listAlerts().sortedBy { it.createdAtMs }
       val lifecycleEvents = snapshotPort.exportAllLifecycleEvents()
         .sortedWith(compareBy({ it.serverTimestampMs }, { it.eventId }))
+      val teacherMessages = snapshotPort.exportAllTeacherMessages()
+        .sortedBy { it.messageSeq }
+      val helpRequests = snapshotPort.exportAllHelpRequests()
+        .sortedWith(compareBy({ it.createdAtMs }, { it.requestId }))
 
       BackupBundlePayload(
-        backupSchemaVersion = 1,
+        backupSchemaVersion = 2,
         exportedAtMs = exportedAtMs,
         reason = reason,
         examDefinition = exam?.toBackup(),
@@ -80,6 +84,8 @@ class ExamBackupService(
         auditEntries = auditEntries.map { it.toBackup() },
         teacherAlerts = alerts.map { it.toBackup() },
         lifecycleEvents = lifecycleEvents.map { it.toBackup() },
+        teacherMessages = teacherMessages.map { it.toBackup() },
+        helpRequests = helpRequests.map { it.toBackup() },
       )
     }
 
@@ -131,6 +137,8 @@ class ExamBackupService(
     val domainAudit = payload.auditEntries.map { it.toDomain() }
     val domainAlerts = payload.teacherAlerts.map { it.toDomain() }
     val domainLifecycle = payload.lifecycleEvents.map { it.toDomain() }
+    val domainMessages = payload.teacherMessages.map { it.toDomain() }
+    val domainHelpRequests = payload.helpRequests.map { it.toDomain() }
 
     val verification = txRunner.runInTransaction {
       snapshotPort.replaceAllExamDataFromBackup(
@@ -144,6 +152,8 @@ class ExamBackupService(
         auditEntries = domainAudit,
         alerts = domainAlerts,
         lifecycleEvents = domainLifecycle,
+        teacherMessages = domainMessages,
+        helpRequests = domainHelpRequests,
       )
       val chainCheck = auditRepository.verifyChain()
       if (!chainCheck.valid) {

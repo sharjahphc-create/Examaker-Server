@@ -154,6 +154,7 @@ enum class TeacherAlertType {
   NOT_ME_REPORTED,
   ACCOUNT_LOCKED,
   LIFECYCLE_EVENT,
+  HELP_REQUEST,
 }
 
 data class TeacherAlert(
@@ -164,6 +165,52 @@ data class TeacherAlert(
   val message: String,
   val createdAtMs: Long,
   val resolved: Boolean = false,
+)
+
+@Serializable
+enum class MessageTargetType {
+  ALL,
+  SECTION,
+  STUDENT,
+}
+
+@Serializable
+enum class MessageSeverity {
+  INFO,
+  WARNING,
+}
+
+data class TeacherMessageRecord(
+  val messageSeq: Int,
+  val examId: String,
+  val targetType: MessageTargetType,
+  val targetSection: String? = null,
+  val targetStudentId: String? = null,
+  val text: String,
+  val severity: MessageSeverity,
+  val sentAtMs: Long,
+)
+
+@Serializable
+enum class HelpRequestKind {
+  NEED_HELP,
+  TECHNICAL_PROBLEM,
+}
+
+@Serializable
+enum class HelpRequestStatus {
+  OPEN,
+  RESOLVED,
+}
+
+data class HelpRequestRecord(
+  val requestId: String,
+  val studentId: String,
+  val examId: String,
+  val kind: HelpRequestKind,
+  val status: HelpRequestStatus,
+  val createdAtMs: Long,
+  val resolvedAtMs: Long? = null,
 )
 
 data class RecordedLifecycleEvent(

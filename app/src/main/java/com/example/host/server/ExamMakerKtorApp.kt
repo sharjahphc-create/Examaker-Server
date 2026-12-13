@@ -8,6 +8,7 @@ import com.exammaker.engine.model.ErrorCode
 import com.exammaker.engine.model.ErrorResponse
 import com.exammaker.engine.model.ExamRuntimeState
 import com.exammaker.engine.model.HeartbeatRequest
+import com.exammaker.engine.model.HelpRequestCreateRequest
 import com.exammaker.engine.model.LifecycleBatchRequest
 import com.exammaker.engine.model.LoginRequest
 import com.exammaker.engine.model.StudentSession
@@ -16,12 +17,17 @@ import com.exammaker.engine.teacher.ConfigureExamRequest
 import com.exammaker.engine.teacher.ExamControlResponse
 import com.exammaker.engine.teacher.ExtendDeadlineRequest
 import com.exammaker.engine.teacher.MakeUpExamRequest
+import com.exammaker.engine.teacher.QuestionCsvImportRequest
+import com.exammaker.engine.teacher.QuestionCsvParser
 import com.exammaker.engine.teacher.RegradeRequest
 import com.exammaker.engine.teacher.ResetPinRequest
+import com.exammaker.engine.teacher.ReviewDocumentBuilder
+import com.exammaker.engine.teacher.ReviewPdfRenderer
 import com.exammaker.engine.teacher.RosterCsvImportRequest
 import com.exammaker.engine.teacher.StudentActionResponse
 import com.exammaker.engine.teacher.TeacherLoginRequest
 import com.exammaker.engine.teacher.TeacherLoginResponse
+import com.exammaker.engine.teacher.TeacherMessageCreate
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -54,6 +60,8 @@ import io.ktor.util.AttributeKey
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
 import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
 
@@ -61,6 +69,7 @@ const val MAX_ANSWER_BODY_BYTES = 8 * 1024
 const val MAX_STANDARD_JSON_BODY_BYTES = 4 * 1024
 const val MAX_TEACHER_JSON_BODY_BYTES = 16 * 1024
 const val MAX_TEACHER_CSV_BODY_BYTES = 256 * 1024
+const val MAX_QUESTION_CSV_BODY_BYTES = 1_000_000
 
 private val WS_AUTHORIZED_SESSION_KEY = AttributeKey<StudentSession>("wsAuthorizedSession")
 
@@ -142,6 +151,7 @@ private suspend fun <T> readBoundedJson(
 fun Application.configureExamMakerRoutes(
   engine: ExamEngine,
   liveHub: LiveWebSocketHub = LiveWebSocketHub(engine),
+  reviewPdfRenderer: ReviewPdfRenderer? = null,
   onStructuredLog: (String) -> Unit = {},
 ) {
   install(ContentNegotiation) {
@@ -268,6 +278,35 @@ fun Application.configureExamMakerRoutes(
       val (body, _) = readBoundedJson(call, LifecycleBatchRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
       engine.recordLifecycleEvents(auth, body)
       call.respond(HttpStatusCode.Accepted)
+    }
+
+    get("/v1/messages") {
+      val auth = call.request.headers[HttpHeaders.Authorization]
+      val rawAfter = call.request.queryParameters["after"]
+      val afterSeq = if (rawAfter == null) {
+        0
+      } else {
+        rawAfter.toIntOrNull() ?: throw EngineException(
+          httpStatus = 422,
+          error = ErrorResponse(
+            code = ErrorCode.VALIDATION_FAILED,
+            message = "Query parameter 'after' must be an integer.",
+            retryable = false,
+          ),
+        )
+      }
+      call.respond(HttpStatusCode.OK, engine.getStudentMessages(auth, afterSeq))
+    }
+
+    post("/v1/help-request") {
+      val auth = call.request.headers[HttpHeaders.Authorization]
+      val (body, _) = readBoundedJson(call, HelpRequestCreateRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
+      call.respond(HttpStatusCode.OK, engine.createHelpRequest(auth, body))
+    }
+
+    get("/v1/help-request") {
+      val auth = call.request.headers[HttpHeaders.Authorization]
+      call.respond(HttpStatusCode.OK, engine.getStudentHelpRequest(auth))
     }
 
     val liveWsAuthPlugin = createRouteScopedPlugin("LiveWsAuth") {
@@ -504,7 +543,110 @@ fun Application.configureExamMakerRoutes(
         val (body, _) = readBoundedJson(call, MakeUpExamRequest.serializer(), MAX_TEACHER_JSON_BODY_BYTES)
         call.respond(HttpStatusCode.OK, engine.createMakeUpExam(auth, body))
       }
+
+      // --- Tier 1 Teacher Routes (api/teacher-openapi.yaml 0.2.0-draft) ---
+
+      post("/messages") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val (body, _) = readBoundedJson(call, TeacherMessageCreate.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
+        call.respond(HttpStatusCode.OK, engine.sendTeacherMessage(auth, body))
+      }
+
+      get("/help-requests") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val status = call.request.queryParameters["status"]?.trim()?.takeIf { it.isNotEmpty() } ?: "OPEN"
+        call.respond(HttpStatusCode.OK, engine.listHelpRequests(auth, status))
+      }
+
+      post("/help-requests/{requestId}/resolve") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val requestId = call.parameters["requestId"].orEmpty()
+        call.respond(HttpStatusCode.OK, engine.resolveHelpRequest(auth, requestId))
+      }
+
+      get("/students/{studentId}/review") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val studentId = call.parameters["studentId"].orEmpty()
+        val includeCorrect = parseBooleanQueryParam(call.request.queryParameters["includeCorrectAnswers"], "includeCorrectAnswers")
+        val includeScore = parseBooleanQueryParam(call.request.queryParameters["includeScore"], "includeScore")
+        call.respond(
+          HttpStatusCode.OK,
+          engine.getStudentReview(
+            adminToken = auth,
+            studentId = studentId,
+            includeCorrectAnswers = includeCorrect,
+            includeScore = includeScore,
+          ),
+        )
+      }
+
+      get("/students/{studentId}/review.pdf") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val studentId = call.parameters["studentId"].orEmpty()
+        val includeCorrect = parseBooleanQueryParam(call.request.queryParameters["includeCorrectAnswers"], "includeCorrectAnswers")
+        val includeScore = parseBooleanQueryParam(call.request.queryParameters["includeScore"], "includeScore")
+        val review = engine.getStudentReview(
+          adminToken = auth,
+          studentId = studentId,
+          includeCorrectAnswers = includeCorrect,
+          includeScore = includeScore,
+        )
+        val renderer = reviewPdfRenderer ?: throw EngineException(
+          httpStatus = 500,
+          error = ErrorResponse(
+            code = ErrorCode.INTERNAL,
+            message = "PDF renderer is not configured on this server.",
+            retryable = false,
+          ),
+        )
+        val pdfBytes = withContext(Dispatchers.Default) {
+          renderer.renderToPdfBytes(ReviewDocumentBuilder.build(review))
+        }
+        val safeId = studentId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.ifBlank { "student" }
+        call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"review_${safeId}.pdf\"")
+        call.respondBytes(
+          bytes = pdfBytes,
+          contentType = ContentType.Application.Pdf,
+          status = HttpStatusCode.OK,
+        )
+      }
+
+      get("/exam/questions/template") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val csv = engine.getQuestionCsvTemplate(auth)
+        call.response.header(
+          HttpHeaders.ContentDisposition,
+          "attachment; filename=\"${QuestionCsvParser.DEFAULT_TEMPLATE_FILENAME}\"",
+        )
+        call.respondText(
+          text = csv,
+          contentType = ContentType.Text.CSV.withCharset(Charsets.UTF_8),
+          status = HttpStatusCode.OK,
+        )
+      }
+
+      post("/exam/questions/import") {
+        val auth = call.request.headers[HttpHeaders.Authorization]
+        val (body, _) = readBoundedJson(call, QuestionCsvImportRequest.serializer(), MAX_QUESTION_CSV_BODY_BYTES)
+        call.respond(HttpStatusCode.OK, engine.importQuestionsCsv(auth, body))
+      }
     }
+  }
+}
+
+private fun parseBooleanQueryParam(raw: String?, name: String): Boolean {
+  if (raw == null || raw.isBlank()) return false
+  return when (raw.trim().lowercase()) {
+    "true" -> true
+    "false" -> false
+    else -> throw EngineException(
+      httpStatus = 422,
+      error = ErrorResponse(
+        code = ErrorCode.VALIDATION_FAILED,
+        message = "Query parameter '$name' must be true or false.",
+        retryable = false,
+      ),
+    )
   }
 }
 
@@ -516,3 +658,4 @@ private fun ExamRuntimeState.toControlResponse() = ExamControlResponse(
   totalPausedMs = totalPausedMs,
   endedAtMs = endedAtMs,
 )
+

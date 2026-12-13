@@ -230,3 +230,38 @@ data class BackupHistoryEntity(
   val success: Boolean,
   val detail: String,
 )
+
+@Entity(
+  tableName = "teacher_messages",
+  indices = [
+    Index(value = ["examId"]),
+  ],
+)
+data class TeacherMessageEntity(
+  @PrimaryKey(autoGenerate = true) val messageSeq: Int = 0,
+  val examId: String,
+  val targetType: String,
+  val targetSection: String? = null,
+  val targetStudentId: String? = null,
+  val text: String,
+  val severity: String,
+  val sentAtMs: Long,
+)
+
+@Entity(
+  tableName = "help_requests",
+  indices = [
+    Index(value = ["examId", "status"]),
+    Index(value = ["examId", "studentId"]),
+  ],
+)
+data class HelpRequestEntity(
+  @PrimaryKey val requestId: String,
+  val studentId: String,
+  val examId: String,
+  val kind: String,
+  val status: String,
+  val createdAtMs: Long,
+  val resolvedAtMs: Long? = null,
+)
+

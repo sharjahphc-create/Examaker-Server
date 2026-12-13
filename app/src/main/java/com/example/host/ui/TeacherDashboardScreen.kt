@@ -198,13 +198,14 @@ fun TeacherDashboardScreen(
           PlainStatusBanner(dashboard = dashboard, fallbackStatus = state.examStatus)
         }
 
-        // 2. Exam lifecycle + Configure + Exam JSON & Roster CSV Import controls
+        // 2. Exam lifecycle + Configure + Exam JSON, Question CSV & Roster CSV Import controls
         item(key = "exam_controls") {
           ExamControlPanel(
             dashboard = dashboard,
             fallbackStatus = state.examStatus,
             onConfigureClick = { showConfigureDialog = true },
             onImportExamJsonClick = callbacks.onImportExamQuestionnaire,
+            onImportQuestionCsvClick = callbacks.onImportQuestionCsv,
             onImportCsvClick = callbacks.onImportRosterCsv,
             onStartExam = callbacks.onStartExam,
             onPauseExam = callbacks.onPauseExam,
@@ -213,11 +214,23 @@ fun TeacherDashboardScreen(
           )
         }
 
-        // 2b. Downloadable sample templates for Exam Questionnaire (.json) and Roster (.csv)
+        // 2b. Downloadable sample templates for Exam (.json), Questions (.csv), and Roster (.csv)
         item(key = "sample_templates") {
           SampleTemplatesSection(
             onDownloadExamTemplate = callbacks.onDownloadExamTemplate,
+            onDownloadQuestionCsvTemplate = callbacks.onDownloadQuestionCsvTemplate,
             onDownloadRosterTemplate = callbacks.onDownloadRosterTemplate,
+          )
+        }
+
+        // 2c. Teacher Broadcast Messages (active or paused exams)
+        item(key = "broadcast_messages") {
+          BroadcastMessageSection(
+            examStatus = dashboard?.examStatus ?: state.examStatus,
+            sections = dashboard?.sections.orEmpty(),
+            students = dashboard?.students.orEmpty(),
+            lastResult = state.lastBroadcastResult,
+            onSend = callbacks.onSendTeacherMessage,
           )
         }
 
@@ -241,6 +254,14 @@ fun TeacherDashboardScreen(
               onSelectSection = callbacks.onSelectSectionFilter,
             )
           }
+        }
+
+        // 4b. Open Student Help Requests (oldest first)
+        item(key = "help_requests") {
+          HelpRequestsSection(
+            requests = state.openHelpRequests,
+            onResolve = callbacks.onResolveHelpRequest,
+          )
         }
 
         // 5. Prioritized Needs Review section
@@ -364,6 +385,14 @@ fun TeacherDashboardScreen(
         pinResetTarget = null
         callbacks.onResetStudentPin(student.studentId, newPin)
       },
+    )
+  }
+
+  state.pendingQuestionCsvPreview?.let { preview ->
+    QuestionCsvPreviewDialog(
+      preview = preview,
+      onConfirm = callbacks.onConfirmQuestionCsvImport,
+      onDismiss = callbacks.onDismissQuestionCsvPreview,
     )
   }
 }
@@ -531,6 +560,7 @@ private fun ExamControlPanel(
   fallbackStatus: ExamStatus,
   onConfigureClick: () -> Unit,
   onImportExamJsonClick: () -> Unit,
+  onImportQuestionCsvClick: () -> Unit,
   onImportCsvClick: () -> Unit,
   onStartExam: () -> Unit,
   onPauseExam: () -> Unit,
@@ -655,6 +685,22 @@ private fun ExamControlPanel(
       }
 
       OutlinedButton(
+        onClick = onImportQuestionCsvClick,
+        enabled = status == ExamStatus.NOT_STARTED,
+        modifier = Modifier
+          .defaultMinSize(minHeight = 48.dp)
+          .testTag("dashboard_import_questions_csv_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.UploadFile,
+          contentDescription = null,
+          modifier = Modifier.size(18.dp),
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(stringResource(R.string.action_import_questions_csv))
+      }
+
+      OutlinedButton(
         onClick = onImportCsvClick,
         modifier = Modifier
           .defaultMinSize(minHeight = 48.dp)
@@ -676,6 +722,7 @@ private fun ExamControlPanel(
 @Composable
 private fun SampleTemplatesSection(
   onDownloadExamTemplate: () -> Unit,
+  onDownloadQuestionCsvTemplate: () -> Unit,
   onDownloadRosterTemplate: () -> Unit,
 ) {
   Surface(
@@ -718,6 +765,21 @@ private fun SampleTemplatesSection(
           )
           Spacer(modifier = Modifier.width(6.dp))
           Text(stringResource(R.string.action_download_exam_template))
+        }
+
+        OutlinedButton(
+          onClick = onDownloadQuestionCsvTemplate,
+          modifier = Modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("dashboard_download_question_csv_template_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Download,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(stringResource(R.string.action_download_question_csv_template))
         }
 
         OutlinedButton(

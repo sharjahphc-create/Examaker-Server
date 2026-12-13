@@ -11,7 +11,12 @@ import com.exammaker.engine.model.ExamAsset
 import com.exammaker.engine.model.ExamDefinition
 import com.exammaker.engine.model.ExamRuntimeState
 import com.exammaker.engine.model.ExamStatus
+import com.exammaker.engine.model.HelpRequestKind
+import com.exammaker.engine.model.HelpRequestRecord
+import com.exammaker.engine.model.HelpRequestStatus
 import com.exammaker.engine.model.LifecycleEventType
+import com.exammaker.engine.model.MessageSeverity
+import com.exammaker.engine.model.MessageTargetType
 import com.exammaker.engine.model.QuestionType
 import com.exammaker.engine.model.Receipt
 import com.exammaker.engine.model.RecordedLifecycleEvent
@@ -24,6 +29,7 @@ import com.exammaker.engine.model.StudentSession
 import com.exammaker.engine.model.SubmissionRecord
 import com.exammaker.engine.model.TeacherAlert
 import com.exammaker.engine.model.TeacherAlertType
+import com.exammaker.engine.model.TeacherMessageRecord
 import java.util.Base64
 import kotlinx.serialization.Serializable
 
@@ -77,6 +83,8 @@ data class BackupBundlePayload(
   val auditEntries: List<BackupAuditEntry>,
   val teacherAlerts: List<BackupTeacherAlert>,
   val lifecycleEvents: List<BackupLifecycleEvent>,
+  val teacherMessages: List<BackupTeacherMessage> = emptyList(),
+  val helpRequests: List<BackupHelpRequest> = emptyList(),
 )
 
 @Serializable
@@ -249,6 +257,29 @@ data class BackupLifecycleEvent(
   val clientTimestampMs: Long,
   val serverTimestampMs: Long,
   val durationMs: Long? = null,
+)
+
+@Serializable
+data class BackupTeacherMessage(
+  val messageSeq: Int,
+  val examId: String,
+  val targetType: MessageTargetType,
+  val targetSection: String? = null,
+  val targetStudentId: String? = null,
+  val text: String,
+  val severity: MessageSeverity,
+  val sentAtMs: Long,
+)
+
+@Serializable
+data class BackupHelpRequest(
+  val requestId: String,
+  val studentId: String,
+  val examId: String,
+  val kind: HelpRequestKind,
+  val status: HelpRequestStatus,
+  val createdAtMs: Long,
+  val resolvedAtMs: Long? = null,
 )
 
 data class BackupExportResult(
@@ -584,5 +615,47 @@ object BackupMappers {
     clientTimestampMs = clientTimestampMs,
     serverTimestampMs = serverTimestampMs,
     durationMs = durationMs,
+  )
+
+  fun TeacherMessageRecord.toBackup(): BackupTeacherMessage = BackupTeacherMessage(
+    messageSeq = messageSeq,
+    examId = examId,
+    targetType = targetType,
+    targetSection = targetSection,
+    targetStudentId = targetStudentId,
+    text = text,
+    severity = severity,
+    sentAtMs = sentAtMs,
+  )
+
+  fun BackupTeacherMessage.toDomain(): TeacherMessageRecord = TeacherMessageRecord(
+    messageSeq = messageSeq,
+    examId = examId,
+    targetType = targetType,
+    targetSection = targetSection,
+    targetStudentId = targetStudentId,
+    text = text,
+    severity = severity,
+    sentAtMs = sentAtMs,
+  )
+
+  fun HelpRequestRecord.toBackup(): BackupHelpRequest = BackupHelpRequest(
+    requestId = requestId,
+    studentId = studentId,
+    examId = examId,
+    kind = kind,
+    status = status,
+    createdAtMs = createdAtMs,
+    resolvedAtMs = resolvedAtMs,
+  )
+
+  fun BackupHelpRequest.toDomain(): HelpRequestRecord = HelpRequestRecord(
+    requestId = requestId,
+    studentId = studentId,
+    examId = examId,
+    kind = kind,
+    status = status,
+    createdAtMs = createdAtMs,
+    resolvedAtMs = resolvedAtMs,
   )
 }

@@ -9,11 +9,13 @@ import com.exammaker.engine.model.AuditEntry
 import com.exammaker.engine.model.CommittedAnswerEvent
 import com.exammaker.engine.model.ExamDefinition
 import com.exammaker.engine.model.ExamRuntimeState
+import com.exammaker.engine.model.HelpRequestRecord
 import com.exammaker.engine.model.RecordedLifecycleEvent
 import com.exammaker.engine.model.RosterEntry
 import com.exammaker.engine.model.StudentSession
 import com.exammaker.engine.model.SubmissionRecord
 import com.exammaker.engine.model.TeacherAlert
+import com.exammaker.engine.model.TeacherMessageRecord
 
 interface TransactionRunner {
   fun <T> runInTransaction(block: () -> T): T
@@ -89,11 +91,29 @@ interface AdminCredentialRepository {
   fun saveAdminPasswordRecord(record: AdminPasswordRecord)
 }
 
+interface TeacherMessageRepository {
+  fun saveMessage(record: TeacherMessageRecord): TeacherMessageRecord
+  fun listMessagesForExam(examId: String): List<TeacherMessageRecord>
+  fun listAllMessages(): List<TeacherMessageRecord>
+}
+
+interface HelpRequestRepository {
+  fun findByRequestId(requestId: String): HelpRequestRecord?
+  fun findOpenByStudent(examId: String, studentId: String): HelpRequestRecord?
+  fun findLatestByStudent(examId: String, studentId: String): HelpRequestRecord?
+  fun saveHelpRequest(record: HelpRequestRecord)
+  fun listHelpRequestsForExam(examId: String): List<HelpRequestRecord>
+  fun listAllHelpRequests(): List<HelpRequestRecord>
+  fun resolveAllOpenForExam(examId: String, resolvedAtMs: Long): Int
+}
+
 interface BackupSnapshotPort {
   fun exportAllAnswerEvents(): List<CommittedAnswerEvent>
   fun exportAllAcceptedAnswers(): Map<Pair<String, String>, List<AcceptedAnswer>>
   fun exportAllSubmissions(): List<SubmissionRecord>
   fun exportAllLifecycleEvents(): List<RecordedLifecycleEvent>
+  fun exportAllTeacherMessages(): List<TeacherMessageRecord> = emptyList()
+  fun exportAllHelpRequests(): List<HelpRequestRecord> = emptyList()
   fun replaceAllExamDataFromBackup(
     examDefinition: ExamDefinition?,
     runtimeState: ExamRuntimeState,
@@ -105,6 +125,8 @@ interface BackupSnapshotPort {
     auditEntries: List<AuditEntry>,
     alerts: List<TeacherAlert>,
     lifecycleEvents: List<RecordedLifecycleEvent>,
+    teacherMessages: List<TeacherMessageRecord> = emptyList(),
+    helpRequests: List<HelpRequestRecord> = emptyList(),
   )
 }
 

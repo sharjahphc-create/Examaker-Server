@@ -1,6 +1,10 @@
 package com.exammaker.engine.teacher
 
 import com.exammaker.engine.model.ExamStatus
+import com.exammaker.engine.model.HelpRequestKind
+import com.exammaker.engine.model.HelpRequestStatus
+import com.exammaker.engine.model.MessageSeverity
+import com.exammaker.engine.model.MessageTargetType
 import com.exammaker.engine.model.QuestionType
 import com.exammaker.engine.model.RegradeAction
 import com.exammaker.engine.model.RegradeRecord
@@ -145,6 +149,7 @@ data class LiveDashboardSummary(
   val disconnectedCount: Int,
   val notLoggedInCount: Int,
   val needsReviewCount: Int,
+  val openHelpRequestCount: Int = 0,
   val plainStatusLine: String,
   val sections: List<String>,
   val needsReview: List<NeedsReviewItem>,
@@ -234,4 +239,112 @@ data class MakeUpExamResult(
   val parentExamId: String? = null,
   val studentCount: Int,
   val generatedPins: List<GeneratedStudentPin>,
+)
+
+// --- Tier 1 Teacher API Models (api/teacher-openapi.yaml 0.2.0-draft) ---
+
+@Serializable
+data class MessageTarget(
+  val type: MessageTargetType,
+  val section: String? = null,
+  val studentId: String? = null,
+)
+
+@Serializable
+data class TeacherMessageCreate(
+  val text: String,
+  val severity: MessageSeverity = MessageSeverity.INFO,
+  val target: MessageTarget,
+)
+
+@Serializable
+data class TeacherMessageSent(
+  val messageSeq: Int,
+  val recipientCount: Int,
+)
+
+@Serializable
+data class HelpRequestRow(
+  val requestId: String,
+  val studentId: String,
+  val displayName: String,
+  val section: String = "",
+  val kind: HelpRequestKind,
+  val status: HelpRequestStatus,
+  val createdAtMs: Long,
+  val resolvedAtMs: Long? = null,
+)
+
+@Serializable
+data class HelpRequestList(
+  val requests: List<HelpRequestRow>,
+)
+
+@Serializable
+data class ReviewOption(
+  val optionId: String,
+  val text: String,
+)
+
+@Serializable
+enum class ReviewItemResult {
+  CORRECT,
+  INCORRECT,
+  UNANSWERED,
+  NEEDS_MANUAL_REVIEW,
+}
+
+@Serializable
+data class ReviewItem(
+  val questionId: String,
+  val questionNumber: Int,
+  val type: QuestionType,
+  val prompt: String,
+  val options: List<ReviewOption>? = null,
+  val answered: Boolean,
+  val studentAnswerDisplay: String,
+  val correctAnswerDisplay: String? = null,
+  val result: ReviewItemResult? = null,
+  val pointsEarned: Double? = null,
+  val pointsPossible: Double? = null,
+)
+
+@Serializable
+data class StudentReview(
+  val studentId: String,
+  val displayName: String,
+  val section: String,
+  val examId: String,
+  val examTitle: String,
+  val submissionStatus: String,
+  val submittedAtMs: Long? = null,
+  val serverFinalized: Boolean,
+  val receiptId: String? = null,
+  val answersSha256Hex: String? = null,
+  val includesCorrectAnswers: Boolean,
+  val includesScore: Boolean,
+  val earnedPoints: Double? = null,
+  val possiblePoints: Double? = null,
+  val items: List<ReviewItem>,
+)
+
+@Serializable
+data class QuestionCsvImportRequest(
+  val csvText: String,
+  val dryRun: Boolean = false,
+)
+
+@Serializable
+data class QuestionCsvError(
+  val row: Int,
+  val column: String,
+  val message: String,
+)
+
+@Serializable
+data class QuestionCsvImportResult(
+  val dryRun: Boolean,
+  val importedCount: Int,
+  val errors: List<QuestionCsvError>,
+  val warnings: List<String> = emptyList(),
 )

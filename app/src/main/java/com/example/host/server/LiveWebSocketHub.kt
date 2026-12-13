@@ -139,6 +139,24 @@ class LiveWebSocketHub(
           }
         }
       }
+
+      is LiveDispatchEvent.TeacherMessageBroadcast -> {
+        val engine = engineProvider()
+        val snapshot = connections.values.toList()
+        scope.launch {
+          val msg = LiveServerMessage.TeacherMessage(
+            messageSeq = event.record.messageSeq,
+            text = event.record.text,
+            severity = event.record.severity,
+            sentAtMs = event.record.sentAtMs,
+          )
+          for (entry in snapshot) {
+            if (engine.isMessageVisibleToStudent(event.record, entry.studentId)) {
+              sendMessage(entry.socket, msg)
+            }
+          }
+        }
+      }
     }
   }
 

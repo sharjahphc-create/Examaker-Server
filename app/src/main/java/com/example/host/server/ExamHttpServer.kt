@@ -4,6 +4,7 @@ import android.util.Log
 import com.exammaker.engine.ExamEngine
 import com.exammaker.engine.crypto.TlsException
 import com.exammaker.engine.policy.TlsCertificateProvider
+import com.exammaker.engine.teacher.ReviewPdfRenderer
 import io.ktor.events.Events
 import io.ktor.events.raiseCatching
 import io.ktor.server.application.Application
@@ -53,6 +54,7 @@ class ExamHttpServer(
   private val tlsCertificateProvider: TlsCertificateProvider? = null,
   private val liveHub: LiveWebSocketHub = LiveWebSocketHub(examEngine),
   private val logger: (String) -> Unit = { message -> Log.i(TAG, message) },
+  private val reviewPdfRenderer: ReviewPdfRenderer? = null,
 ) {
   init {
     ensurePureJavaNettyTransport()
@@ -148,6 +150,7 @@ class ExamHttpServer(
       engine = examEngine,
       onStructuredLog = logger,
       liveHub = liveHub,
+      reviewPdfRenderer = reviewPdfRenderer,
     )
     monitor.raiseCatching(ApplicationStarted, app, environment.log)
 

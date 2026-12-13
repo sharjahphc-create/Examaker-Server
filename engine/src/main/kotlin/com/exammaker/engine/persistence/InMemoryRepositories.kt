@@ -8,11 +8,14 @@ import com.exammaker.engine.model.AuditEntry
 import com.exammaker.engine.model.CommittedAnswerEvent
 import com.exammaker.engine.model.ExamDefinition
 import com.exammaker.engine.model.ExamRuntimeState
+import com.exammaker.engine.model.HelpRequestRecord
+import com.exammaker.engine.model.HelpRequestStatus
 import com.exammaker.engine.model.RecordedLifecycleEvent
 import com.exammaker.engine.model.RosterEntry
 import com.exammaker.engine.model.StudentSession
 import com.exammaker.engine.model.SubmissionRecord
 import com.exammaker.engine.model.TeacherAlert
+import com.exammaker.engine.model.TeacherMessageRecord
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -33,6 +36,8 @@ class InMemoryExamStore :
   TeacherAlertRepository,
   LifecycleEventRepository,
   AdminCredentialRepository,
+  TeacherMessageRepository,
+  HelpRequestRepository,
   BackupSnapshotPort {
 
   private val lock = ReentrantLock()
@@ -50,6 +55,9 @@ class InMemoryExamStore :
   private val lifecycleEvents = LinkedHashMap<Pair<String, String>, RecordedLifecycleEvent>()
   private val adminTokens = LinkedHashMap<String, AdminTokenRecord>()
   private var adminPasswordRecord: AdminPasswordRecord? = null
+  private val teacherMessages = mutableListOf<TeacherMessageRecord>()
+  private var nextMessageSeq: Int = 1
+  private val helpRequests = LinkedHashMap<String, HelpRequestRecord>()
 
   @Volatile var failNextCommitBeforeDurableWrite: Boolean = false
   @Volatile var failNextCommitAfterDurableWrite: Boolean = false
@@ -68,6 +76,9 @@ class InMemoryExamStore :
     val lifecycleEvents: LinkedHashMap<Pair<String, String>, RecordedLifecycleEvent>,
     val adminTokens: LinkedHashMap<String, AdminTokenRecord>,
     val adminPasswordRecord: AdminPasswordRecord?,
+    val teacherMessages: MutableList<TeacherMessageRecord>,
+    val nextMessageSeq: Int,
+    val helpRequests: LinkedHashMap<String, HelpRequestRecord>,
   )
 
   private fun takeSnapshot(): Snapshot =
@@ -87,6 +98,9 @@ class InMemoryExamStore :
       lifecycleEvents = LinkedHashMap(lifecycleEvents),
       adminTokens = LinkedHashMap(adminTokens),
       adminPasswordRecord = adminPasswordRecord,
+      teacherMessages = teacherMessages.toMutableList(),
+      nextMessageSeq = nextMessageSeq,
+      helpRequests = LinkedHashMap(helpRequests),
     )
 
   private fun restoreSnapshot(s: Snapshot) {
@@ -103,6 +117,9 @@ class InMemoryExamStore :
     lifecycleEvents.clear(); lifecycleEvents.putAll(s.lifecycleEvents)
     adminTokens.clear(); adminTokens.putAll(s.adminTokens)
     adminPasswordRecord = s.adminPasswordRecord
+    teacherMessages.clear(); teacherMessages.addAll(s.teacherMessages)
+    nextMessageSeq = s.nextMessageSeq
+    helpRequests.clear(); helpRequests.putAll(s.helpRequests)
   }
 
   override fun <T> runInTransaction(block: () -> T): T = lock.withLock {
@@ -151,6 +168,8 @@ class InMemoryExamStore :
     submissions.clear()
     teacherAlerts.clear()
     lifecycleEvents.clear()
+    teacherMessages.clear()
+    helpRequests.clear()
     roster.clear()
     newRoster.forEach { roster[it.studentId] = it }
   }
@@ -380,6 +399,67 @@ class InMemoryExamStore :
     adminPasswordRecord = record
   }
 
+  override fun saveMessage(record: TeacherMessageRecord): TeacherMessageRecord = lock.withLock {
+    val seq = if (record.messageSeq > 0) {
+      if (record.messageSeq >= nextMessageSeq) nextMessageSeq = record.messageSeq + 1
+      record.messageSeq
+    } else {
+      nextMessageSeq++
+    }
+    val saved = record.copy(messageSeq = seq)
+    teacherMessages.add(saved)
+    saved
+  }
+
+  override fun listMessagesForExam(examId: String): List<TeacherMessageRecord> = lock.withLock {
+    teacherMessages.filter { it.examId == examId }.sortedBy { it.messageSeq }
+  }
+
+  override fun listAllMessages(): List<TeacherMessageRecord> = lock.withLock {
+    teacherMessages.sortedBy { it.messageSeq }
+  }
+
+  override fun findByRequestId(requestId: String): HelpRequestRecord? = lock.withLock {
+    helpRequests[requestId]
+  }
+
+  override fun findOpenByStudent(examId: String, studentId: String): HelpRequestRecord? = lock.withLock {
+    helpRequests.values.firstOrNull {
+      it.examId == examId && it.studentId == studentId && it.status == HelpRequestStatus.OPEN
+    }
+  }
+
+  override fun findLatestByStudent(examId: String, studentId: String): HelpRequestRecord? = lock.withLock {
+    helpRequests.values
+      .filter { it.examId == examId && it.studentId == studentId }
+      .maxByOrNull { it.createdAtMs }
+  }
+
+  override fun saveHelpRequest(record: HelpRequestRecord) = lock.withLock {
+    helpRequests[record.requestId] = record
+  }
+
+  override fun listHelpRequestsForExam(examId: String): List<HelpRequestRecord> = lock.withLock {
+    helpRequests.values
+      .filter { it.examId == examId }
+      .sortedWith(compareBy<HelpRequestRecord> { it.createdAtMs }.thenBy { it.requestId })
+  }
+
+  override fun listAllHelpRequests(): List<HelpRequestRecord> = lock.withLock {
+    helpRequests.values.sortedWith(compareBy<HelpRequestRecord> { it.createdAtMs }.thenBy { it.requestId })
+  }
+
+  override fun resolveAllOpenForExam(examId: String, resolvedAtMs: Long): Int = lock.withLock {
+    var count = 0
+    helpRequests.entries.forEach { (id, req) ->
+      if (req.examId == examId && req.status == HelpRequestStatus.OPEN) {
+        helpRequests[id] = req.copy(status = HelpRequestStatus.RESOLVED, resolvedAtMs = resolvedAtMs)
+        count++
+      }
+    }
+    count
+  }
+
   override fun exportAllAnswerEvents(): List<CommittedAnswerEvent> = lock.withLock {
     answerHistory.toList()
   }
@@ -396,6 +476,14 @@ class InMemoryExamStore :
     lifecycleEvents.values.toList()
   }
 
+  override fun exportAllTeacherMessages(): List<TeacherMessageRecord> = lock.withLock {
+    teacherMessages.sortedBy { it.messageSeq }
+  }
+
+  override fun exportAllHelpRequests(): List<HelpRequestRecord> = lock.withLock {
+    helpRequests.values.sortedWith(compareBy<HelpRequestRecord> { it.createdAtMs }.thenBy { it.requestId })
+  }
+
   override fun replaceAllExamDataFromBackup(
     examDefinition: ExamDefinition?,
     runtimeState: ExamRuntimeState,
@@ -407,6 +495,8 @@ class InMemoryExamStore :
     auditEntries: List<AuditEntry>,
     alerts: List<TeacherAlert>,
     lifecycleEvents: List<RecordedLifecycleEvent>,
+    teacherMessages: List<TeacherMessageRecord>,
+    helpRequests: List<HelpRequestRecord>,
   ) = lock.withLock {
     this.examDefinition = examDefinition
     this.runtimeState = runtimeState
@@ -434,5 +524,10 @@ class InMemoryExamStore :
     alerts.forEach { this.teacherAlerts[it.alertId] = it }
     this.lifecycleEvents.clear()
     lifecycleEvents.forEach { this.lifecycleEvents[it.sessionId to it.eventId] = it }
+    this.teacherMessages.clear()
+    this.teacherMessages.addAll(teacherMessages.sortedBy { it.messageSeq })
+    this.nextMessageSeq = (this.teacherMessages.maxOfOrNull { it.messageSeq } ?: 0) + 1
+    this.helpRequests.clear()
+    helpRequests.forEach { this.helpRequests[it.requestId] = it }
   }
 }

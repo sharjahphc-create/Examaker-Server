@@ -28,11 +28,17 @@ import com.exammaker.engine.model.ExamStatus
 import com.exammaker.engine.model.ExamSummary
 import com.exammaker.engine.model.HeartbeatRequest
 import com.exammaker.engine.model.HeartbeatResponse
+import com.exammaker.engine.model.HelpRequestCreateRequest
+import com.exammaker.engine.model.HelpRequestKind
+import com.exammaker.engine.model.HelpRequestRecord
+import com.exammaker.engine.model.HelpRequestStatus
 import com.exammaker.engine.model.HelloResponse
 import com.exammaker.engine.model.LifecycleBatchRequest
 import com.exammaker.engine.model.LiveServerMessage
 import com.exammaker.engine.model.LoginRequest
 import com.exammaker.engine.model.LoginResponse
+import com.exammaker.engine.model.MessageSeverity
+import com.exammaker.engine.model.MessageTargetType
 import com.exammaker.engine.model.MultipleSelectPayload
 import com.exammaker.engine.model.OptionPayload
 import com.exammaker.engine.model.QuestionPayload
@@ -46,6 +52,9 @@ import com.exammaker.engine.model.SessionRevocationReason
 import com.exammaker.engine.model.SessionState
 import com.exammaker.engine.model.ShortAnswerPayload
 import com.exammaker.engine.model.SingleChoicePayload
+import com.exammaker.engine.model.StudentHelpRequestResponse
+import com.exammaker.engine.model.StudentMessageItem
+import com.exammaker.engine.model.StudentMessagesResponse
 import com.exammaker.engine.model.StudentSession
 import com.exammaker.engine.model.StudentSummary
 import com.exammaker.engine.model.SubmissionRecord
@@ -54,16 +63,20 @@ import com.exammaker.engine.model.SubmissionResult
 import com.exammaker.engine.model.SubmissionState
 import com.exammaker.engine.model.TeacherAlert
 import com.exammaker.engine.model.TeacherAlertType
+import com.exammaker.engine.model.TeacherMessageRecord
 import com.exammaker.engine.model.TrueFalsePayload
 import com.exammaker.engine.persistence.AdminCredentialRepository
 import com.exammaker.engine.persistence.AnswerRepository
 import com.exammaker.engine.persistence.AuditRepository
 import com.exammaker.engine.persistence.ExamRepository
+import com.exammaker.engine.persistence.HelpRequestRepository
+import com.exammaker.engine.persistence.InMemoryExamStore
 import com.exammaker.engine.persistence.LifecycleEventRepository
 import com.exammaker.engine.persistence.RosterRepository
 import com.exammaker.engine.persistence.SessionRepository
 import com.exammaker.engine.persistence.SubmissionRepository
 import com.exammaker.engine.persistence.TeacherAlertRepository
+import com.exammaker.engine.persistence.TeacherMessageRepository
 import com.exammaker.engine.persistence.TransactionRunner
 import com.exammaker.engine.policy.Clock
 import com.exammaker.engine.policy.EngineSecurityConfig
@@ -76,15 +89,24 @@ import com.exammaker.engine.teacher.ExamGradingEngine
 import com.exammaker.engine.teacher.ExamQuestionnaireParser
 import com.exammaker.engine.teacher.ExamResultsReport
 import com.exammaker.engine.teacher.GeneratedStudentPin
+import com.exammaker.engine.teacher.HelpRequestList
+import com.exammaker.engine.teacher.HelpRequestRow
 import com.exammaker.engine.teacher.LiveDashboardSummary
 import com.exammaker.engine.teacher.MakeUpExamRequest
 import com.exammaker.engine.teacher.MakeUpExamResult
+import com.exammaker.engine.teacher.QuestionCsvImportRequest
+import com.exammaker.engine.teacher.QuestionCsvImportResult
+import com.exammaker.engine.teacher.QuestionCsvParser
 import com.exammaker.engine.teacher.RegradeRequest
 import com.exammaker.engine.teacher.ResultsCsvExporter
 import com.exammaker.engine.teacher.RosterCsvImportRequest
 import com.exammaker.engine.teacher.RosterCsvImportResult
 import com.exammaker.engine.teacher.RosterCsvParser
+import com.exammaker.engine.teacher.StudentReview
+import com.exammaker.engine.teacher.StudentReviewBuilder
 import com.exammaker.engine.teacher.TeacherDashboardBuilder
+import com.exammaker.engine.teacher.TeacherMessageCreate
+import com.exammaker.engine.teacher.TeacherMessageSent
 import com.exammaker.engine.teacher.TeacherSampleExamFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -116,6 +138,10 @@ sealed class LiveDispatchEvent {
     val studentId: String,
     val reason: SessionRevocationReason,
   ) : LiveDispatchEvent()
+
+  data class TeacherMessageBroadcast(
+    val record: TeacherMessageRecord,
+  ) : LiveDispatchEvent()
 }
 
 class ExamEngine(
@@ -136,6 +162,10 @@ class ExamEngine(
   private val config: EngineSecurityConfig = EngineSecurityConfig(),
   private val secureRandom: SecureRandom = SecureRandom(),
   private val onLiveEvent: (LiveDispatchEvent) -> Unit = {},
+  private val teacherMessageRepository: TeacherMessageRepository =
+    (examRepository as? TeacherMessageRepository) ?: InMemoryExamStore(),
+  private val helpRequestRepository: HelpRequestRepository =
+    (examRepository as? HelpRequestRepository) ?: InMemoryExamStore(),
 ) {
   private val helloRateLimiter =
     SlidingWindowRateLimiter(config.helloMaxPerClientPerMinute, 60_000L)
@@ -153,6 +183,10 @@ class ExamEngine(
     SlidingWindowRateLimiter(config.adminLoginMaxPerClientPerMinute, 60_000L)
   private val adminFailedClientLimiter =
     SlidingWindowRateLimiter(config.maxFailedLoginsPerClientPerMinute, 60_000L)
+  private val teacherMessageRateLimiter =
+    SlidingWindowRateLimiter(1, 5_000L)
+  private val helpRequestStudentRateLimiter =
+    SlidingWindowRateLimiter(1, 30_000L)
 
   fun receiptPublicKeyBase64Url(): String {
     val runtime = examRepository.getRuntimeState()
@@ -734,10 +768,17 @@ class ExamEngine(
       sessionRepository.saveSession(freshSession.copy(lastHeartbeatAtMs = now))
       val runtime = examRepository.getRuntimeState()
       val rosterEntry = rosterRepository.findByStudentId(freshSession.studentId)
+      val latestMessageSeq = teacherMessageRepository.listMessagesForExam(freshSession.examId)
+        .filter { isMessageVisibleToRosterEntry(it, freshSession.studentId, rosterEntry) }
+        .maxOfOrNull { it.messageSeq } ?: 0
+      val helpRequestOpen =
+        helpRequestRepository.findOpenByStudent(freshSession.examId, freshSession.studentId) != null
       HeartbeatResponse(
         serverTimeMs = now,
         examStatus = runtime.status,
         studentDeadlineMs = computeStudentDeadlineMs(runtime, rosterEntry),
+        latestMessageSeq = latestMessageSeq,
+        helpRequestOpen = helpRequestOpen,
       )
     }
   }
@@ -848,6 +889,155 @@ class ExamEngine(
       }
     }
   }
+
+  // -------------------------------------------------------------------------
+  // Tier 1 Student Routes: Broadcast Messages & Help Requests
+  // -------------------------------------------------------------------------
+
+  fun getStudentMessages(bearerToken: String?, afterSeq: Int = 0): StudentMessagesResponse {
+    if (afterSeq < 0) {
+      throw validationFailedException("Query parameter 'after' must be 0 or greater.")
+    }
+    val now = clock.nowMs()
+    val session = authenticateStudent(bearerToken, now)
+    val rosterEntry = rosterRepository.findByStudentId(session.studentId)
+    val allVisible = teacherMessageRepository.listMessagesForExam(session.examId)
+      .filter { isMessageVisibleToRosterEntry(it, session.studentId, rosterEntry) }
+      .sortedBy { it.messageSeq }
+    val latestSeq = allVisible.lastOrNull()?.messageSeq ?: 0
+    val newer = allVisible.filter { it.messageSeq > afterSeq }
+    val page = newer.take(MAX_STUDENT_MESSAGES_PAGE)
+    val hasMore = newer.size > MAX_STUDENT_MESSAGES_PAGE
+    return StudentMessagesResponse(
+      messages = page.map {
+        StudentMessageItem(
+          messageSeq = it.messageSeq,
+          text = it.text,
+          severity = it.severity,
+          sentAtMs = it.sentAtMs,
+        )
+      },
+      latestMessageSeq = latestSeq,
+      hasMore = hasMore,
+    )
+  }
+
+  fun createHelpRequest(
+    bearerToken: String?,
+    request: HelpRequestCreateRequest,
+  ): StudentHelpRequestResponse {
+    val cleanRequestId = request.requestId.trim()
+    if (cleanRequestId.isEmpty() || cleanRequestId.length > 64) {
+      throw validationFailedException("requestId must be between 1 and 64 characters.")
+    }
+    val now = clock.nowMs()
+    val session = authenticateStudent(bearerToken, now)
+    requireIdentityConfirmed(session)
+
+    return txRunner.runInTransaction {
+      val existingById = helpRequestRepository.findByRequestId(cleanRequestId)
+      if (existingById != null) {
+        if (existingById.studentId != session.studentId || existingById.examId != session.examId) {
+          throw EngineException(
+            httpStatus = 409,
+            error = ErrorResponse(
+              code = ErrorCode.VALIDATION_FAILED,
+              message = "Help request ID already exists for another session.",
+              retryable = false,
+            ),
+          )
+        }
+        return@runInTransaction existingById.toStudentHelpResponse()
+      }
+
+      val runtime = examRepository.getRuntimeState()
+      when (runtime.status) {
+        ExamStatus.NOT_STARTED ->
+          throw examStateException(ErrorCode.EXAM_NOT_STARTED, "Exam has not started yet.")
+        ExamStatus.ENDED ->
+          throw examStateException(ErrorCode.EXAM_ENDED, "Exam has already ended.")
+        ExamStatus.ACTIVE, ExamStatus.PAUSED -> Unit
+      }
+
+      val openExisting = helpRequestRepository.findOpenByStudent(session.examId, session.studentId)
+      if (openExisting != null) {
+        return@runInTransaction openExisting.toStudentHelpResponse()
+      }
+
+      val rateDecision = helpRequestStudentRateLimiter.checkAndConsume(session.studentId, now)
+      if (!rateDecision.allowed) {
+        throw rateLimitedException(rateDecision.retryAfterMs)
+      }
+
+      val record = HelpRequestRecord(
+        requestId = cleanRequestId,
+        studentId = session.studentId,
+        examId = session.examId,
+        kind = request.kind,
+        status = HelpRequestStatus.OPEN,
+        createdAtMs = now,
+        resolvedAtMs = null,
+      )
+      helpRequestRepository.saveHelpRequest(record)
+      teacherAlertRepository.saveAlert(
+        TeacherAlert(
+          alertId = "alt_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+          type = TeacherAlertType.HELP_REQUEST,
+          studentId = session.studentId,
+          sessionId = session.sessionId,
+          message = "Student requested help (${request.kind.name}).",
+          createdAtMs = now,
+          resolved = false,
+        ),
+      )
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "HELP_REQUEST_CREATED",
+        actorType = "STUDENT",
+        actorId = session.studentId,
+        summary = "Created help request $cleanRequestId (${request.kind.name}).",
+      )
+      record.toStudentHelpResponse()
+    }
+  }
+
+  fun getStudentHelpRequest(bearerToken: String?): StudentHelpRequestResponse {
+    val now = clock.nowMs()
+    val session = authenticateStudent(bearerToken, now)
+    val latest = helpRequestRepository.findLatestByStudent(session.examId, session.studentId)
+      ?: throw EngineException(
+        httpStatus = 404,
+        error = ErrorResponse(ErrorCode.NOT_FOUND, "No help request found.", retryable = false),
+      )
+    return latest.toStudentHelpResponse()
+  }
+
+  fun isMessageVisibleToStudent(record: TeacherMessageRecord, studentId: String): Boolean {
+    val rosterEntry = rosterRepository.findByStudentId(studentId)
+    return isMessageVisibleToRosterEntry(record, studentId, rosterEntry)
+  }
+
+  private fun isMessageVisibleToRosterEntry(
+    record: TeacherMessageRecord,
+    studentId: String,
+    rosterEntry: RosterEntry?,
+  ): Boolean = when (record.targetType) {
+    MessageTargetType.ALL -> true
+    MessageTargetType.STUDENT -> record.targetStudentId == studentId
+    MessageTargetType.SECTION -> {
+      val targetSec = record.targetSection?.trim().orEmpty()
+      val studentSec = rosterEntry?.section?.trim().orEmpty()
+      targetSec.isNotEmpty() && studentSec.equals(targetSec, ignoreCase = true)
+    }
+  }
+
+  private fun HelpRequestRecord.toStudentHelpResponse() = StudentHelpRequestResponse(
+    requestId = requestId,
+    kind = kind,
+    status = status,
+    createdAtMs = createdAtMs,
+    resolvedAtMs = resolvedAtMs,
+  )
 
   // -------------------------------------------------------------------------
   // WSS /v1/live Authorization & Snapshot Helpers (S3)
@@ -1281,12 +1471,19 @@ class ExamEngine(
         }
       }
 
+      val resolvedHelpCount = helpRequestRepository.resolveAllOpenForExam(exam.examId, now)
+      if (resolvedHelpCount > 0) {
+        teacherAlertRepository.listAlerts()
+          .filter { it.type == TeacherAlertType.HELP_REQUEST && !it.resolved }
+          .forEach { teacherAlertRepository.saveAlert(it.copy(resolved = true)) }
+      }
+
       auditRepository.appendAudit(
         timestampMs = now,
         eventType = "EXAM_ENDED",
         actorType = "TEACHER_ADMIN",
         actorId = adminId,
-        summary = "Exam ${exam.examId} ended and confirmed unsubmitted students finalized by server.",
+        summary = "Exam ${exam.examId} ended, confirmed unsubmitted students finalized, and $resolvedHelpCount open help request(s) auto-resolved.",
       )
       state to true
     }
@@ -1654,6 +1851,22 @@ class ExamEngine(
     } else {
       emptyMap()
     }
+    val openHelpRequestCount = if (exam != null) {
+      val rosterById = roster.associateBy { it.studentId }
+      val normalizedFilter = sectionFilter?.trim()?.takeIf { it.isNotEmpty() }
+      helpRequestRepository.listHelpRequestsForExam(exam.examId)
+        .filter { it.status == HelpRequestStatus.OPEN }
+        .count { req ->
+          if (normalizedFilter == null) {
+            true
+          } else {
+            val studentSec = rosterById[req.studentId]?.section?.trim().orEmpty()
+            studentSec.equals(normalizedFilter, ignoreCase = true)
+          }
+        }
+    } else {
+      0
+    }
     return TeacherDashboardBuilder.buildDashboard(
       exam = exam,
       runtime = runtime,
@@ -1665,6 +1878,7 @@ class ExamEngine(
       nowMs = now,
       disconnectThresholdMs = config.heartbeatDisconnectThresholdMs,
       sectionFilter = sectionFilter,
+      openHelpRequestCount = openHelpRequestCount,
     )
   }
 
@@ -1912,6 +2126,338 @@ class ExamEngine(
       parentExamId = makeUpExam.parentExamId,
       studentCount = freshRoster.size,
       generatedPins = generatedPins,
+    )
+  }
+
+  // -------------------------------------------------------------------------
+  // Tier 1 Teacher Operations (all strictly gated by authenticateAdmin)
+  // -------------------------------------------------------------------------
+
+  fun getStudentReview(
+    adminToken: String?,
+    studentId: String,
+    includeCorrectAnswers: Boolean = false,
+    includeScore: Boolean = false,
+  ): StudentReview {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    val exam = examRepository.getExamDefinition()
+      ?: throw EngineException(
+        httpStatus = 404,
+        error = ErrorResponse(ErrorCode.NOT_FOUND, "No exam loaded.", retryable = false),
+      )
+    val student = rosterRepository.findByStudentId(studentId)
+      ?: throw EngineException(
+        httpStatus = 404,
+        error = ErrorResponse(ErrorCode.NOT_FOUND, "Student not found.", retryable = false),
+      )
+    val submission = submissionRepository.findSubmissionByStudent(exam.examId, studentId)
+      ?: throw EngineException(
+        httpStatus = 404,
+        error = ErrorResponse(ErrorCode.NOT_FOUND, "Student has no submission yet.", retryable = false),
+      )
+    val acceptedAnswers = answerRepository.getAcceptedAnswers(exam.examId, studentId)
+    val review = StudentReviewBuilder.buildStudentReview(
+      exam = exam,
+      student = student,
+      submission = submission,
+      acceptedAnswers = acceptedAnswers,
+      includeCorrectAnswers = includeCorrectAnswers,
+      includeScore = includeScore,
+    )
+    txRunner.runInTransaction {
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "STUDENT_REVIEW_VIEWED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Prepared review for $studentId (includeCorrect=$includeCorrectAnswers, includeScore=$includeScore).",
+      )
+    }
+    return review
+  }
+
+  fun sendTeacherMessage(
+    adminToken: String?,
+    request: TeacherMessageCreate,
+  ): TeacherMessageSent {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+
+    // Strip ISO control characters and trim; preserve plain text literally (never interpret HTML/Markdown).
+    val sanitizedText = buildString(request.text.length) {
+      for (ch in request.text) {
+        if (!ch.isISOControl()) {
+          append(ch)
+        }
+      }
+    }.trim()
+    if (sanitizedText.isEmpty() || sanitizedText.length > MAX_TEACHER_MESSAGE_LENGTH) {
+      throw validationFailedException(
+        "Message text must be between 1 and $MAX_TEACHER_MESSAGE_LENGTH plain-text characters.",
+      )
+    }
+
+    val exam = examRepository.getExamDefinition()
+      ?: throw EngineException(
+        httpStatus = 404,
+        error = ErrorResponse(ErrorCode.NOT_FOUND, "No exam loaded.", retryable = false),
+      )
+    val runtime = examRepository.getRuntimeState()
+    when (runtime.status) {
+      ExamStatus.ENDED ->
+        throw examStateException(ErrorCode.EXAM_ENDED, "Cannot send messages after the exam has ended.")
+      ExamStatus.NOT_STARTED ->
+        throw examStateException(ErrorCode.EXAM_NOT_STARTED, "Start the exam before sending student messages.")
+      ExamStatus.ACTIVE, ExamStatus.PAUSED -> Unit
+    }
+
+    val roster = rosterRepository.listRoster()
+    val targetSection: String?
+    val targetStudentId: String?
+    val recipientCount: Int
+    val targetAuditLabel: String
+
+    when (request.target.type) {
+      MessageTargetType.ALL -> {
+        targetSection = null
+        targetStudentId = null
+        recipientCount = roster.size
+        targetAuditLabel = "ALL"
+      }
+      MessageTargetType.SECTION -> {
+        val rawSec = request.target.section?.trim().orEmpty()
+        if (rawSec.isEmpty()) {
+          throw validationFailedException("Target section is required when target type is SECTION.")
+        }
+        val matching = roster.filter { it.section.trim().equals(rawSec, ignoreCase = true) }
+        if (matching.isEmpty()) {
+          throw validationFailedException("Section '$rawSec' was not found in the roster.")
+        }
+        targetSection = matching.first().section.trim()
+        targetStudentId = null
+        recipientCount = matching.size
+        targetAuditLabel = "SECTION:$targetSection"
+      }
+      MessageTargetType.STUDENT -> {
+        val rawSid = request.target.studentId?.trim().orEmpty()
+        if (rawSid.isEmpty()) {
+          throw validationFailedException("Target studentId is required when target type is STUDENT.")
+        }
+        val student = roster.firstOrNull { it.studentId == rawSid }
+          ?: throw validationFailedException("Student '$rawSid' was not found in the roster.")
+        targetSection = null
+        targetStudentId = student.studentId
+        recipientCount = 1
+        targetAuditLabel = "STUDENT:${student.studentId}"
+      }
+    }
+
+    val rateDecision = teacherMessageRateLimiter.checkAndConsume("teacher_broadcast", now)
+    if (!rateDecision.allowed) {
+      throw rateLimitedException(rateDecision.retryAfterMs)
+    }
+
+    val saved = txRunner.runInTransaction {
+      val freshRuntime = examRepository.getRuntimeState()
+      if (freshRuntime.status == ExamStatus.ENDED) {
+        throw examStateException(ErrorCode.EXAM_ENDED, "Cannot send messages after the exam has ended.")
+      }
+      if (freshRuntime.status == ExamStatus.NOT_STARTED) {
+        throw examStateException(ErrorCode.EXAM_NOT_STARTED, "Start the exam before sending student messages.")
+      }
+      val stored = teacherMessageRepository.saveMessage(
+        TeacherMessageRecord(
+          messageSeq = 0,
+          examId = exam.examId,
+          targetType = request.target.type,
+          targetSection = targetSection,
+          targetStudentId = targetStudentId,
+          text = sanitizedText,
+          severity = request.severity,
+          sentAtMs = now,
+        ),
+      )
+      // Audit stores sequence number and target only — never message text.
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "TEACHER_MESSAGE_SENT",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Sent messageSeq=${stored.messageSeq} severity=${stored.severity.name} target=$targetAuditLabel recipients=$recipientCount.",
+      )
+      stored
+    }
+
+    onLiveEvent(LiveDispatchEvent.TeacherMessageBroadcast(saved))
+
+    return TeacherMessageSent(
+      messageSeq = saved.messageSeq,
+      recipientCount = recipientCount,
+    )
+  }
+
+  fun listHelpRequests(
+    adminToken: String?,
+    statusFilter: String = "OPEN",
+  ): HelpRequestList {
+    val now = clock.nowMs()
+    authenticateAdmin(adminToken, now)
+    val normalized = statusFilter.trim().uppercase()
+    if (normalized !in setOf("OPEN", "RESOLVED", "ALL")) {
+      throw validationFailedException("Invalid help request status filter '$statusFilter'. Use OPEN, RESOLVED, or ALL.")
+    }
+    val exam = examRepository.getExamDefinition() ?: return HelpRequestList(emptyList())
+    val rosterById = rosterRepository.listRoster().associateBy { it.studentId }
+    val rows = helpRequestRepository.listHelpRequestsForExam(exam.examId)
+      .filter { rec ->
+        when (normalized) {
+          "OPEN" -> rec.status == HelpRequestStatus.OPEN
+          "RESOLVED" -> rec.status == HelpRequestStatus.RESOLVED
+          else -> true
+        }
+      }
+      .sortedWith(compareBy<HelpRequestRecord> { it.createdAtMs }.thenBy { it.requestId })
+      .map { rec ->
+        val student = rosterById[rec.studentId]
+        HelpRequestRow(
+          requestId = rec.requestId,
+          studentId = rec.studentId,
+          displayName = student?.displayName ?: rec.studentId,
+          section = student?.section.orEmpty(),
+          kind = rec.kind,
+          status = rec.status,
+          createdAtMs = rec.createdAtMs,
+          resolvedAtMs = rec.resolvedAtMs,
+        )
+      }
+    return HelpRequestList(requests = rows)
+  }
+
+  fun resolveHelpRequest(adminToken: String?, requestId: String): HelpRequestRow {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    val cleanId = requestId.trim()
+    return txRunner.runInTransaction {
+      val existing = helpRequestRepository.findByRequestId(cleanId)
+        ?: throw EngineException(
+          httpStatus = 404,
+          error = ErrorResponse(ErrorCode.NOT_FOUND, "Help request not found.", retryable = false),
+        )
+      val updated = if (existing.status == HelpRequestStatus.RESOLVED) {
+        existing
+      } else {
+        existing.copy(status = HelpRequestStatus.RESOLVED, resolvedAtMs = now).also {
+          helpRequestRepository.saveHelpRequest(it)
+        }
+      }
+      teacherAlertRepository.listAlerts()
+        .filter { it.studentId == existing.studentId && it.type == TeacherAlertType.HELP_REQUEST && !it.resolved }
+        .forEach { teacherAlertRepository.saveAlert(it.copy(resolved = true)) }
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "HELP_REQUEST_RESOLVED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Resolved help request ${existing.requestId} for ${existing.studentId}.",
+      )
+      val student = rosterRepository.findByStudentId(existing.studentId)
+      HelpRequestRow(
+        requestId = updated.requestId,
+        studentId = updated.studentId,
+        displayName = student?.displayName ?: updated.studentId,
+        section = student?.section.orEmpty(),
+        kind = updated.kind,
+        status = updated.status,
+        createdAtMs = updated.createdAtMs,
+        resolvedAtMs = updated.resolvedAtMs,
+      )
+    }
+  }
+
+  fun getQuestionCsvTemplate(adminToken: String?): String {
+    authenticateAdmin(adminToken, clock.nowMs())
+    return QuestionCsvParser.sampleQuestionTemplateCsv()
+  }
+
+  fun importQuestionsCsv(
+    adminToken: String?,
+    request: QuestionCsvImportRequest,
+  ): QuestionCsvImportResult {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+
+    val currentRuntime = examRepository.getRuntimeState()
+    if (currentRuntime.status != ExamStatus.NOT_STARTED) {
+      throw EngineException(
+        httpStatus = 409,
+        error = ErrorResponse(
+          ErrorCode.VALIDATION_FAILED,
+          "Questions can only be imported before the exam starts (status must be NOT_STARTED).",
+          retryable = false,
+        ),
+      )
+    }
+
+    val parsed = QuestionCsvParser.parse(request.csvText)
+    if (parsed.errors.isNotEmpty()) {
+      return QuestionCsvImportResult(
+        dryRun = request.dryRun,
+        importedCount = 0,
+        errors = parsed.errors,
+        warnings = parsed.warnings,
+      )
+    }
+
+    if (request.dryRun) {
+      return QuestionCsvImportResult(
+        dryRun = true,
+        importedCount = parsed.questions.size,
+        errors = emptyList(),
+        warnings = parsed.warnings,
+      )
+    }
+
+    txRunner.runInTransaction {
+      val freshRuntime = examRepository.getRuntimeState()
+      if (freshRuntime.status != ExamStatus.NOT_STARTED) {
+        throw EngineException(
+          httpStatus = 409,
+          error = ErrorResponse(
+            ErrorCode.VALIDATION_FAILED,
+            "Questions can only be imported before the exam starts (status must be NOT_STARTED).",
+            retryable = false,
+          ),
+        )
+      }
+      val existing = examRepository.getExamDefinition()
+      val updatedExam = if (existing != null) {
+        existing.copy(questions = parsed.questions)
+      } else {
+        ExamDefinition(
+          examId = "exam_${UUID.randomUUID().toString().replace("-", "").take(8)}",
+          title = "Imported Exam",
+          joinCode = "EXAM2026",
+          defaultDurationMs = 60 * 60_000L,
+          questions = parsed.questions,
+        )
+      }
+      examRepository.saveExamDefinition(updatedExam)
+      // Audit records only question count and exam ID — never CSV file contents or answer keys.
+      auditRepository.appendAudit(
+        timestampMs = now,
+        eventType = "QUESTIONS_CSV_IMPORTED",
+        actorType = "TEACHER_ADMIN",
+        actorId = adminId,
+        summary = "Imported ${parsed.questions.size} question(s) from CSV into exam ${updatedExam.examId}.",
+      )
+    }
+
+    return QuestionCsvImportResult(
+      dryRun = false,
+      importedCount = parsed.questions.size,
+      errors = emptyList(),
+      warnings = parsed.warnings,
     )
   }
 
@@ -2301,5 +2847,7 @@ class ExamEngine(
   companion object {
     private const val DUMMY_SALT_HEX = "00112233445566778899aabbccddeeff"
     private const val DUMMY_HASH_HEX = "0000000000000000000000000000000000000000000000000000000000000000"
+    const val MAX_STUDENT_MESSAGES_PAGE = 50
+    const val MAX_TEACHER_MESSAGE_LENGTH = 280
   }
 }

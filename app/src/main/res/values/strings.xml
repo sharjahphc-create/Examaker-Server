@@ -195,4 +195,61 @@
     <string name="cert_checklist_title">Field Acceptance Checklist (11 Scenarios)</string>
     <string name="cert_checklist_hint">Tap a scenario status badge to record physical-device test outcomes before exporting your report.</string>
     <string name="action_export_certification_report">Export Certification Report (.md)</string>
+    <!-- Tier 1 — Student Review, Broadcast Messages, Help Requests & Question CSV Import -->
+    <string name="nav_review">Review</string>
+    <string name="teacher_review_title">Student Review</string>
+    <string name="teacher_review_subtitle">Per-student answers, PDF reports &amp; section ZIP</string>
+    <string name="review_sections_title">Sections</string>
+    <string name="review_all_sections">All Sections</string>
+    <string name="review_students_title">Students in %1$s</string>
+    <string name="review_students_empty">No students in this section yet.</string>
+    <string name="review_no_submission_label">No submission yet</string>
+    <string name="review_back_to_sections">Sections</string>
+    <string name="review_back_to_students">Students</string>
+    <string name="review_switch_show_correct">Show correct answers</string>
+    <string name="review_switch_show_score">Show score</string>
+    <string name="review_action_create_pdf">Create PDF</string>
+    <string name="review_action_share_pdf">Share</string>
+    <string name="review_action_export_zip">Export Section (.zip)</string>
+    <string name="review_exporting_zip_progress">Exporting PDFs: %1$d / %2$d</string>
+    <string name="review_zip_summary_title">Section ZIP Export Summary</string>
+    <string name="review_zip_summary_body">Exported %1$d student PDF(s) for %2$s. Skipped: %3$d.</string>
+    <string name="review_zip_skipped_label">Skipped (no submission):</string>
+    <string name="review_share_dialog_title">Share Personal Student Data?</string>
+    <string name="review_share_dialog_body">This PDF contains personal exam data for %1$s (%2$s). Share it only with this student. Once shared outside ExamMaker, this file is outside ExamMaker\'s control.</string>
+    <string name="review_share_dialog_confirm">Share PDF</string>
+    <string name="review_share_chooser_title">Share Student Review PDF</string>
+    <string name="review_pdf_ready_banner">PDF ready in temporary cache. Tap Share to send or leave this screen to clear it automatically.</string>
+    <string name="review_student_answer_label">Student answer</string>
+    <string name="review_unanswered_label">Not answered</string>
+    <string name="review_correct_answer_label">Correct answer</string>
+    <string name="review_privacy_notice">Personal student data — share only with this student.</string>
+    <!-- Teacher Broadcast Messages -->
+    <string name="broadcast_title">Send Message to Students</string>
+    <string name="broadcast_subtitle">Plain text (1–280 chars). Active or paused exams only.</string>
+    <string name="broadcast_label_message">Announcement message</string>
+    <string name="broadcast_label_warning">Mark as warning</string>
+    <string name="broadcast_target_all">All</string>
+    <string name="broadcast_target_section">Section</string>
+    <string name="broadcast_target_student">Student</string>
+    <string name="broadcast_action_send">Send Message</string>
+    <string name="broadcast_quick_10_min">10 minutes left</string>
+    <string name="broadcast_quick_5_min">5 minutes left</string>
+    <string name="broadcast_quick_check_answers">Please check your answers</string>
+    <string name="broadcast_quick_stay_seated">Please stay seated</string>
+    <string name="broadcast_exam_inactive_hint">Start the exam before sending student announcements.</string>
+    <!-- Student Help Requests -->
+    <string name="help_requests_title">Help Requests</string>
+    <string name="help_requests_empty">No open help requests.</string>
+    <string name="help_kind_need_help">Need help</string>
+    <string name="help_kind_technical_problem">Technical problem</string>
+    <string name="action_resolve_help">Resolve</string>
+    <!-- Question CSV Import -->
+    <string name="action_import_questions_csv">Import Questions CSV</string>
+    <string name="action_download_question_csv_template">Questions Template (.csv)</string>
+    <string name="dialog_question_csv_title">Question CSV Preview</string>
+    <string name="dialog_question_csv_valid_summary">Ready to import %1$d question(s). Review warnings below before confirming.</string>
+    <string name="dialog_question_csv_error_summary">Found %1$d error(s). Fix every row in your CSV file and try again (all-or-nothing import).</string>
+    <string name="action_confirm_question_csv_import">Confirm Import</string>
 </resources>
+

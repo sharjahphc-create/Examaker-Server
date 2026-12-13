@@ -109,3 +109,27 @@ This file records repository gaps, decided choices, and open items across Milest
 3. `AnswerAck.originalStatus`: optional enum `[ACCEPTED, DUPLICATE, SEQUENCE_GAP, REJECTED, LATE_REJECTED]` returned when `status == DUPLICATE`.
 4. `AnswerAck.status`: documented stop-retry rule (`ACCEPTED`, `REJECTED`, `LATE_REJECTED`, `DUPLICATE` stop retrying; resend only after `SEQUENCE_GAP` from `expectedSequence`).
 5. `Error.code`: added `FORBIDDEN` (HTTP `403`, wrong token type) and updated `responses.Forbidden` example.
+
+---
+
+## 4. Tier 1 Feature Milestone Decisions & Contract Notes (Prompt A — Server)
+
+19. **Student contract `api/openapi.yaml` (`0.3.0-draft`) — Synced & Verified**
+    - Synced `/api/openapi.yaml` verbatim from the attached `0.3.0-draft` contract (preserving all three `x-test-vectors` unchanged) and audited every Tier 1 student endpoint (`GET /v1/messages?after=N`, `POST /v1/help-request`, `GET /v1/help-request`), `HeartbeatResponse` fields (`latestMessageSeq`, `helpRequestOpen`, always serialized in JSON), and WSS `/v1/live` `teacher.message` frame for exact schema alignment.
+
+20. **Schema placement typo in `api/teacher-openapi.yaml` (`0.2.0-draft`) — Flagged (contract untouched)**
+    - In the attached `api/teacher-openapi.yaml` (`0.2.0-draft`), `openHelpRequestCount` appears under `TeacherStudentRow` rather than `LiveDashboardSummary`.
+    - Because contract files must not be edited during implementation, `/api/teacher-openapi.yaml` was kept byte-for-byte identical to the attachment, while the server exposes `openHelpRequestCount` on `LiveDashboardSummary` as specified in `tier1-prompts.md`.
+    - **Action needed:** Move `openHelpRequestCount` from `TeacherStudentRow` to `LiveDashboardSummary` in the next revision of `teacher-openapi.yaml`.
+
+21. **PDF rendering (`PdfDocument` + `StaticLayout`) & Robolectric verification limits — Decided**
+    - `AndroidPdfReviewRenderer` uses Android's built-in `android.graphics.pdf.PdfDocument` and `StaticLayout` (`TextDirectionHeuristics.FIRSTSTRONG_LTR`) with zero third-party PDF libraries, sharing files via `FileProvider` from `cacheDir/review_pdfs/` (zero storage permissions) and cleaning up cache files on share return, screen leave, and app startup.
+    - Because Robolectric's JVM runtime lacks native Android Skia PDF libraries, `Tier1HostTest` verifies the real `StaticLayout` pagination pipeline, Arabic text preservation, cache lifecycle, and streaming Section ZIP export locally, while native `PdfDocument` visual output, Arabic glyph shaping, Android Share Sheet, and SAF pickers remain flagged for real-device testing.
+
+22. **Room schema `v3 -> v4` (`MIGRATION_3_4`) & backup compatibility — Decided**
+    - Added `teacher_messages` and `help_requests` tables via `MIGRATION_3_4` with zero destructive fallback while preserving `ExamHostDatabase.assertMigrationSafe` so upgrades cannot run while an exam is `ACTIVE`.
+    - Extended `exammaker-backup-v1` snapshots to include `teacherMessages` and `helpRequests` (defaulting to empty lists when restoring older backups) with zero secrets persisted.
+
+23. **GitHub Actions CI status — Pending owner verification**
+    - `/.github/workflows/build.yml` already validates both `/api/openapi.yaml` and `/api/teacher-openapi.yaml` and runs `:engine:test`, `:loadtest:test`, `:app:testDebugUnitTest`, and `:app:assembleDebug` with zero embedded secrets. Status remains **workflow prepared, awaiting a green GitHub run**.
+

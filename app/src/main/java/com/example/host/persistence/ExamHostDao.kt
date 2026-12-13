@@ -210,4 +210,63 @@ interface ExamHostDao {
 
   @Query("SELECT COUNT(*) FROM audit_entries")
   fun countAuditEntries(): Int
+
+  // --- Teacher Broadcast Messages (Room v4) ---
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  fun insertTeacherMessage(entity: TeacherMessageEntity): Long
+
+  @Query("SELECT * FROM teacher_messages WHERE examId = :examId ORDER BY messageSeq ASC")
+  fun listTeacherMessagesForExam(examId: String): List<TeacherMessageEntity>
+
+  @Query("SELECT * FROM teacher_messages ORDER BY messageSeq ASC")
+  fun listAllTeacherMessages(): List<TeacherMessageEntity>
+
+  @Query("DELETE FROM teacher_messages")
+  fun clearTeacherMessages()
+
+  // --- Student Help Requests (Room v4) ---
+
+  @Query("SELECT * FROM help_requests WHERE requestId = :requestId LIMIT 1")
+  fun findHelpRequestById(requestId: String): HelpRequestEntity?
+
+  @Query(
+    """
+    SELECT * FROM help_requests
+    WHERE examId = :examId AND studentId = :studentId AND status = 'OPEN'
+    ORDER BY createdAtMs DESC, requestId DESC LIMIT 1
+    """,
+  )
+  fun findOpenHelpRequestByStudent(examId: String, studentId: String): HelpRequestEntity?
+
+  @Query(
+    """
+    SELECT * FROM help_requests
+    WHERE examId = :examId AND studentId = :studentId
+    ORDER BY createdAtMs DESC, requestId DESC LIMIT 1
+    """,
+  )
+  fun findLatestHelpRequestByStudent(examId: String, studentId: String): HelpRequestEntity?
+
+  @Upsert
+  fun upsertHelpRequest(entity: HelpRequestEntity)
+
+  @Query("SELECT * FROM help_requests WHERE examId = :examId ORDER BY createdAtMs ASC, requestId ASC")
+  fun listHelpRequestsForExam(examId: String): List<HelpRequestEntity>
+
+  @Query("SELECT * FROM help_requests ORDER BY createdAtMs ASC, requestId ASC")
+  fun listAllHelpRequests(): List<HelpRequestEntity>
+
+  @Query(
+    """
+    UPDATE help_requests
+    SET status = 'RESOLVED', resolvedAtMs = :resolvedAtMs
+    WHERE examId = :examId AND status = 'OPEN'
+    """,
+  )
+  fun resolveAllOpenHelpRequestsForExam(examId: String, resolvedAtMs: Long): Int
+
+  @Query("DELETE FROM help_requests")
+  fun clearHelpRequests()
 }
+

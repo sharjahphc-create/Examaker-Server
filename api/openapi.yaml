@@ -1,3 +1,11 @@
+# Changelog (0.3.0-draft) - Tier 1 release:
+# e) New POST /v1/help-request (+ GET): student asks the teacher for help. Idempotent by requestId;
+#    at most one OPEN request per student; no free text; rate limited.
+# f) New GET /v1/messages?after=<seq>: teacher messages (plain text, max 280 chars) visible to this
+#    student, in order. Heartbeat now returns `latestMessageSeq` and `helpRequestOpen` so clients can
+#    fetch messages and show help status even when the WebSocket is down.
+# g) x-websocket: new server->client message `teacher.message`.
+# (0.2.0 changes a-d are unchanged and listed below.)
 # Changelog (0.2.0-draft):
 # a) Sequence rule: `lastAcceptedSequence` means "highest sequence number consumed"
 #    (accepted OR terminally rejected). Terminal rejections (`REJECTED` after sequence match,
@@ -12,7 +20,7 @@
 openapi: 3.0.3
 info:
   title: ExamMaker Student API
-  version: 0.2.0-draft
+  version: 0.3.0-draft
   description: |
     Student-facing API of the ExamMaker local exam server. **DRAFT / PROPOSED.**
     Nothing here is implemented or tested. It follows `handover.md` (Revision 2)
@@ -51,6 +59,8 @@ tags:
   - name: Answers
   - name: Submission
   - name: Diagnostics
+  - name: Messages
+  - name: Help
 
 paths:
   /v1/hello:
@@ -363,6 +373,78 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationFailed'
 
+  /v1/help-request:
+    post:
+      tags: [Help]
+      summary: Student asks the teacher for help
+      description: |
+        Idempotent by `requestId`. A student has at most one OPEN request:
+        a new request while one is open returns the existing one (200).
+        No free text, so no student can send abusive or private content
+        through this route. Rate limited (proposed: one new request per
+        30 seconds). The teacher sees it on the dashboard and resolves it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HelpRequestCreate'
+      responses:
+        '200':
+          description: Current help request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelpRequestStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    get:
+      tags: [Help]
+      summary: Latest help request of this student
+      responses:
+        '200':
+          description: Latest help request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelpRequestStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/messages:
+    get:
+      tags: [Messages]
+      summary: Teacher messages addressed to this student
+      description: |
+        Returns messages with `messageSeq` greater than `after`, in order
+        (at most 50 per call; call again while `hasMore` is true). Messages
+        are plain text, shown as a non-blocking banner, and must never
+        cover or disable screen protection. The client remembers the
+        highest `messageSeq` it has shown and never shows one twice.
+      parameters:
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Messages after the given sequence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessagesResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
 x-websocket:
   description: |
     Live events over WSS at `GET /v1/live`. OpenAPI cannot model WebSockets, so
@@ -377,6 +459,8 @@ x-websocket:
       fields: {serverTimeMs: "integer"}
     - type: session.revoked
       fields: {reason: "TEACHER_RESET|REPLACED|EXAM_ENDED|NOT_ME"}
+    - type: teacher.message
+      fields: {messageSeq: "integer", text: "string (max 280)", severity: "INFO|WARNING", sentAtMs: "integer"}
   rules:
     - REST remains the source of truth. After any reconnect the client calls
       `GET /v1/session/state` and resends unacknowledged events.
@@ -697,6 +781,13 @@ components:
         serverTimeMs: {type: integer, format: int64}
         examStatus: {$ref: '#/components/schemas/ExamStatus'}
         studentDeadlineMs: {type: integer, format: int64}
+        latestMessageSeq:
+          type: integer
+          minimum: 0
+          description: Highest message sequence visible to this student. If greater than the last one shown, call `GET /v1/messages?after=`.
+        helpRequestOpen:
+          type: boolean
+          description: True while this student has an OPEN help request.
 
     SubmissionRequest:
       type: object
@@ -805,6 +896,43 @@ components:
         details:
           type: object
           additionalProperties: true
+
+    HelpRequestCreate:
+      type: object
+      required: [requestId, kind]
+      properties:
+        requestId: {type: string, format: uuid}
+        kind: {type: string, enum: [NEED_HELP, TECHNICAL_PROBLEM]}
+
+    HelpRequestStatus:
+      type: object
+      required: [requestId, kind, status, createdAtMs]
+      properties:
+        requestId: {type: string, format: uuid}
+        kind: {type: string, enum: [NEED_HELP, TECHNICAL_PROBLEM]}
+        status: {type: string, enum: [OPEN, RESOLVED]}
+        createdAtMs: {type: integer, format: int64}
+        resolvedAtMs: {type: integer, format: int64}
+
+    TeacherMessage:
+      type: object
+      required: [messageSeq, text, severity, sentAtMs]
+      properties:
+        messageSeq: {type: integer, minimum: 1}
+        text: {type: string, maxLength: 280, description: 'Plain text only. No links, markup, or attachments.'}
+        severity: {type: string, enum: [INFO, WARNING]}
+        sentAtMs: {type: integer, format: int64}
+
+    MessagesResponse:
+      type: object
+      required: [messages, latestMessageSeq, hasMore]
+      properties:
+        messages:
+          type: array
+          maxItems: 50
+          items: {$ref: '#/components/schemas/TeacherMessage'}
+        latestMessageSeq: {type: integer, minimum: 0}
+        hasMore: {type: boolean}
 
   responses:
     InvalidCredentials:

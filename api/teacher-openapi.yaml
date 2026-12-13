@@ -1,5 +1,13 @@
-# ExamMaker Teacher / Admin Local API Contract (Draft 0.1.0-draft)
-# Separate from api/openapi.yaml (Student API contract 0.2.0-draft).
+# Changelog (0.2.0-draft) - Tier 1 release:
+# - POST /v1/teacher/messages: send a plain-text message to ALL, a SECTION, or one STUDENT.
+# - GET /v1/teacher/help-requests and POST .../{requestId}/resolve: handle student help requests.
+# - GET /v1/teacher/students/{studentId}/review and .../review.pdf: per-student answer review and PDF,
+#   with optional correct answers and score (both OFF by default).
+# - GET /v1/teacher/exam/questions/template and POST /v1/teacher/exam/questions/import:
+#   question CSV import with row/column errors and dry run.
+# - LiveDashboardSummary: optional openHelpRequestCount.
+# ExamMaker Teacher / Admin Local API Contract (Draft 0.2.0-draft)
+# Separate from api/openapi.yaml (Student API contract 0.3.0-draft).
 # Security rules:
 # - All /v1/teacher/* routes (except POST /v1/teacher/login) require a TEACHER_ADMIN Bearer token.
 # - Student Bearer tokens MUST be rejected with HTTP 403 FORBIDDEN and logged to the audit chain.
@@ -11,7 +19,7 @@
 openapi: 3.1.0
 info:
   title: ExamMaker Teacher Local API
-  version: 0.1.0-draft
+  version: 0.2.0-draft
   description: >
     Local HTTPS teacher/proctor administration API for the ExamMaker Android and Windows hosts.
     Covers authentication, roster CSV import, sections, practice mode, live dashboard,
@@ -396,6 +404,220 @@ paths:
         '409':
           description: Cannot create make-up while exam is ACTIVE or PAUSED
 
+  /v1/teacher/messages:
+    post:
+      summary: Send a plain-text message to students
+      description: >
+        Target ALL students of the active exam, one SECTION, or one STUDENT.
+        Plain text only (max 280 characters), shown to students as a
+        non-blocking banner. Rate limited (proposed: one message per 5
+        seconds). Audited. Messages are stored so a reconnecting student
+        receives the ones they missed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TeacherMessageCreate'
+      responses:
+        '200':
+          description: Message stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeacherMessageSent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: Validation failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/teacher/help-requests:
+    get:
+      summary: List student help requests
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [OPEN, RESOLVED, ALL]
+            default: OPEN
+      responses:
+        '200':
+          description: Help requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelpRequestList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/help-requests/{requestId}/resolve:
+    post:
+      summary: Mark a help request resolved
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Resolved request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelpRequestRow'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Request not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/teacher/students/{studentId}/review:
+    get:
+      summary: Review one student's submitted answers
+      description: >
+        Returns each question with the student's answer. Correct answers and
+        scores are included ONLY when requested, and both default to false,
+        so a shared copy does not reveal the key by accident. Never contains
+        PINs, tokens, or keys.
+      parameters:
+        - $ref: '#/components/parameters/StudentId'
+        - $ref: '#/components/parameters/IncludeCorrectAnswers'
+        - $ref: '#/components/parameters/IncludeScore'
+      responses:
+        '200':
+          description: Student review
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudentReview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Student not in roster, or no submission yet
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/teacher/students/{studentId}/review.pdf:
+    get:
+      summary: Review of one student as a PDF
+      description: >
+        Same content and same options as the JSON review. The PDF contains:
+        student name and ID, section, exam title, submission time, each
+        question with the answer exactly as given (short answers unchanged),
+        the receipt ID and answers hash, and optionally correct answers and
+        score. It never contains PINs, tokens, or keys. Right-to-left text
+        (for example Arabic) must render correctly. The footer states that
+        the file may contain personal data and should be shared only with
+        the student. Once shared through another app the file is outside
+        ExamMaker's control.
+      parameters:
+        - $ref: '#/components/parameters/StudentId'
+        - $ref: '#/components/parameters/IncludeCorrectAnswers'
+        - $ref: '#/components/parameters/IncludeScore'
+      responses:
+        '200':
+          description: PDF file
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Student not in roster, or no submission yet
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/teacher/exam/questions/template:
+    get:
+      summary: Download the question CSV template
+      description: See `x-question-csv-format`. UTF-8 with BOM so Excel opens non-Latin text correctly.
+      responses:
+        '200':
+          description: CSV template with sample rows
+          content:
+            text/csv:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/teacher/exam/questions/import:
+    post:
+      summary: Import exam questions from CSV text
+      description: >
+        All-or-nothing: if any row has an error nothing is imported. Errors
+        name the exact row and column in plain language. With `dryRun: true`
+        the file is validated and a preview is returned, and nothing is
+        saved. Not allowed after the exam has started. Answer keys are
+        stored server-side only. Images are not supported in CSV version 1.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuestionCsvImportRequest'
+      responses:
+        '200':
+          description: Import or dry-run result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuestionCsvImportResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Exam already started or ended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Validation failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+x-question-csv-format:
+  encoding: UTF-8 (BOM accepted); separators comma or semicolon; RFC 4180 quoting
+  header: type,prompt,option_1,option_2,option_3,option_4,option_5,option_6,correct,points,question_id
+  rules:
+    - '`type`: SINGLE_CHOICE, MULTIPLE_SELECT, TRUE_FALSE, or SHORT_ANSWER (case-insensitive).'
+    - '`prompt` required, max 4000 characters.'
+    - '`option_1`..`option_6`: used by choice types; at least 2 non-empty options; fill from option_1 with no gaps. Left empty for TRUE_FALSE and SHORT_ANSWER.'
+    - '`correct`: SINGLE_CHOICE = one option number, for example 2. MULTIPLE_SELECT = option numbers separated by a vertical bar, for example 1|3. TRUE_FALSE = TRUE or FALSE. SHORT_ANSWER = accepted answers separated by a vertical bar, for example Cairo|Al Qahira.'
+    - '`points`: optional number, default 1, minimum 0.'
+    - '`question_id`: optional; defaults to q1, q2, ... in file order; must be unique.'
+    - 'Maximum 500 rows. Option IDs are assigned by the server; the CSV uses option numbers only.'
+    - 'Excel files (.xlsx) are not read in this version: save as CSV UTF-8 first.'
+    - 'Cells beginning with = + - @ are imported as plain text, never as formulas.'
+
 components:
   securitySchemes:
     TeacherBearerAuth:
@@ -412,6 +634,29 @@ components:
         type: string
         minLength: 1
         maxLength: 64
+    RequestId:
+      name: requestId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IncludeCorrectAnswers:
+      name: includeCorrectAnswers
+      in: query
+      required: false
+      description: Include the correct answers. Default false.
+      schema:
+        type: boolean
+        default: false
+    IncludeScore:
+      name: includeScore
+      in: query
+      required: false
+      description: Include per-question results and the total score. Default false.
+      schema:
+        type: boolean
+        default: false
 
   responses:
     Unauthorized:
@@ -502,6 +747,9 @@ components:
         sectionName:
           type: string
           nullable: true
+        openHelpRequestCount:
+          type: integer
+          minimum: 0
         isPracticeMode:
           type: boolean
         durationMinutes:
@@ -915,3 +1163,213 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/GeneratedStudentPin'
+
+    MessageTarget:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [ALL, SECTION, STUDENT]
+        section:
+          type: string
+          maxLength: 64
+          description: Required when type is SECTION.
+        studentId:
+          type: string
+          maxLength: 64
+          description: Required when type is STUDENT.
+
+    TeacherMessageCreate:
+      type: object
+      required: [text, severity, target]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 280
+          description: Plain text only.
+        severity:
+          type: string
+          enum: [INFO, WARNING]
+        target:
+          $ref: '#/components/schemas/MessageTarget'
+
+    TeacherMessageSent:
+      type: object
+      required: [messageSeq, recipientCount]
+      properties:
+        messageSeq:
+          type: integer
+        recipientCount:
+          type: integer
+
+    HelpRequestRow:
+      type: object
+      required: [requestId, studentId, displayName, kind, status, createdAtMs]
+      properties:
+        requestId:
+          type: string
+          format: uuid
+        studentId:
+          type: string
+        displayName:
+          type: string
+        section:
+          type: string
+        kind:
+          type: string
+          enum: [NEED_HELP, TECHNICAL_PROBLEM]
+        status:
+          type: string
+          enum: [OPEN, RESOLVED]
+        createdAtMs:
+          type: integer
+          format: int64
+        resolvedAtMs:
+          type: integer
+          format: int64
+
+    HelpRequestList:
+      type: object
+      required: [requests]
+      properties:
+        requests:
+          type: array
+          items:
+            $ref: '#/components/schemas/HelpRequestRow'
+
+    ReviewOption:
+      type: object
+      required: [optionId, text]
+      properties:
+        optionId:
+          type: string
+        text:
+          type: string
+
+    ReviewItem:
+      type: object
+      required: [questionId, questionNumber, type, prompt, answered, studentAnswerDisplay]
+      properties:
+        questionId:
+          type: string
+        questionNumber:
+          type: integer
+        type:
+          type: string
+          enum: [SINGLE_CHOICE, MULTIPLE_SELECT, TRUE_FALSE, SHORT_ANSWER]
+        prompt:
+          type: string
+        options:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReviewOption'
+        answered:
+          type: boolean
+        studentAnswerDisplay:
+          type: string
+          description: The answer as text for display, exactly as given for short answers. Empty when unanswered.
+        correctAnswerDisplay:
+          type: string
+          nullable: true
+          description: Present only when includeCorrectAnswers is true.
+        result:
+          type: string
+          nullable: true
+          enum: [CORRECT, INCORRECT, UNANSWERED, NEEDS_MANUAL_REVIEW]
+          description: Present only when includeScore is true.
+        pointsEarned:
+          type: number
+          format: double
+          nullable: true
+        pointsPossible:
+          type: number
+          format: double
+          nullable: true
+
+    StudentReview:
+      type: object
+      required: [studentId, displayName, section, examId, examTitle, submissionStatus, serverFinalized, includesCorrectAnswers, includesScore, items]
+      properties:
+        studentId:
+          type: string
+        displayName:
+          type: string
+        section:
+          type: string
+        examId:
+          type: string
+        examTitle:
+          type: string
+        submissionStatus:
+          type: string
+        submittedAtMs:
+          type: integer
+          format: int64
+        serverFinalized:
+          type: boolean
+        receiptId:
+          type: string
+          nullable: true
+        answersSha256Hex:
+          type: string
+          nullable: true
+        includesCorrectAnswers:
+          type: boolean
+        includesScore:
+          type: boolean
+        earnedPoints:
+          type: number
+          format: double
+          nullable: true
+        possiblePoints:
+          type: number
+          format: double
+          nullable: true
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReviewItem'
+
+    QuestionCsvImportRequest:
+      type: object
+      required: [csvText]
+      properties:
+        csvText:
+          type: string
+          maxLength: 1000000
+        dryRun:
+          type: boolean
+          default: false
+
+    QuestionCsvError:
+      type: object
+      required: [row, column, message]
+      properties:
+        row:
+          type: integer
+          description: Row number in the file (the header is row 1).
+        column:
+          type: string
+        message:
+          type: string
+          description: Plain language, saying how to fix it.
+
+    QuestionCsvImportResult:
+      type: object
+      required: [dryRun, importedCount, errors]
+      properties:
+        dryRun:
+          type: boolean
+        importedCount:
+          type: integer
+          description: Number of questions imported, or that would be imported on a dry run.
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/QuestionCsvError'
+        warnings:
+          type: array
+          items:
+            type: string
