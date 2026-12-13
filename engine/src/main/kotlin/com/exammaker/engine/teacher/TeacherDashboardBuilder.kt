@@ -4,6 +4,8 @@ import com.exammaker.engine.model.AnswerKey
 import com.exammaker.engine.model.ExamDefinition
 import com.exammaker.engine.model.ExamRuntimeState
 import com.exammaker.engine.model.ExamStatus
+import com.exammaker.engine.model.HelpRequestRecord
+import com.exammaker.engine.model.HelpRequestStatus
 import com.exammaker.engine.model.QuestionType
 import com.exammaker.engine.model.RegradeAction
 import com.exammaker.engine.model.RegradeRecord
@@ -32,7 +34,8 @@ object TeacherDashboardBuilder {
     nowMs: Long,
     disconnectThresholdMs: Long,
     sectionFilter: String? = null,
-    openHelpRequestCount: Int = 0,
+    openHelpRequestCount: Int? = null,
+    openHelpRequests: List<HelpRequestRecord> = emptyList(),
   ): LiveDashboardSummary {
     val allSections = roster.map { it.section.trim() }
       .filter { it.isNotEmpty() }
@@ -40,6 +43,7 @@ object TeacherDashboardBuilder {
       .sorted()
 
     val normalizedFilter = sectionFilter?.trim()?.takeIf { it.isNotEmpty() }
+    // Keep row order strictly stable (roster order, independent of live status or help changes).
     val filteredRoster = if (normalizedFilter == null) {
       roster
     } else {
@@ -48,6 +52,14 @@ object TeacherDashboardBuilder {
     val rosterById = filteredRoster.associateBy { it.studentId }
     val submissionsByStudent = submissions.associateBy { it.studentId }
     val sessionsByStudent = sessions.groupBy { it.studentId }
+    val openHelpByStudent: Map<String, HelpRequestRecord> = if (runtime.status == ExamStatus.ENDED) {
+      emptyMap()
+    } else {
+      openHelpRequests
+        .filter { it.status == HelpRequestStatus.OPEN && it.studentId in rosterById }
+        .groupBy { it.studentId }
+        .mapValues { (_, list) -> list.minBy { it.createdAtMs } }
+    }
     val totalQuestions = exam?.questions?.count { !it.voided } ?: 0
 
     var submittedCount = 0
@@ -170,6 +182,7 @@ object TeacherDashboardBuilder {
         )
       }
 
+      val openHelp = openHelpByStudent[entry.studentId]
       studentRows.add(
         TeacherStudentRow(
           studentId = entry.studentId,
@@ -186,6 +199,9 @@ object TeacherDashboardBuilder {
           totalQuestions = totalQuestions,
           submittedAtMs = sub?.serverTimestampMs,
           serverFinalized = sub?.serverFinalized == true,
+          helpRequestId = openHelp?.requestId,
+          helpRequestKind = openHelp?.kind,
+          helpRequestedAtMs = openHelp?.createdAtMs,
         ),
       )
     }
@@ -246,7 +262,7 @@ object TeacherDashboardBuilder {
       disconnectedCount = disconnectedCount,
       notLoggedInCount = notLoggedInCount,
       needsReviewCount = sortedNeedsReview.size,
-      openHelpRequestCount = openHelpRequestCount,
+      openHelpRequestCount = openHelpRequestCount ?: openHelpByStudent.size,
       plainStatusLine = plainStatusLine,
       sections = allSections,
       needsReview = sortedNeedsReview,

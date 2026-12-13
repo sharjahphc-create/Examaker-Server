@@ -211,7 +211,9 @@ class TeacherUiTest {
     assertEquals("S2", clearedNotMeStudent)
 
     composeTestRule.onNodeWithTag("dashboard_lazy_list")
-      .performScrollToNode(hasTestTag("roster_row_S1"))
+      .performScrollToNode(hasTestTag("student_tile_S1"))
+    composeTestRule.onNodeWithTag("student_tile_S1").performClick()
+    composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("extend_5m_S1").performClick()
     assertEquals("S1" to 5, extendedStudent)
   }

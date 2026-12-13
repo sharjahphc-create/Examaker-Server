@@ -133,3 +133,14 @@ This file records repository gaps, decided choices, and open items across Milest
 23. **GitHub Actions CI status — Pending owner verification**
     - `/.github/workflows/build.yml` already validates both `/api/openapi.yaml` and `/api/teacher-openapi.yaml` and runs `:engine:test`, `:loadtest:test`, `:app:testDebugUnitTest`, and `:app:assembleDebug` with zero embedded secrets. Status remains **workflow prepared, awaiting a green GitHub run**.
 
+---
+
+## 5. Dashboard Grid Milestone Decisions & Contract Notes
+
+24. **Missing `api/teacher-openapi.yaml` (`0.3.0-draft`) attachment — Flagged (existing `0.2.0-draft` untouched)**
+    - The Dashboard Grid milestone prompt referenced an attached `api/teacher-openapi.yaml` (`0.3.0-draft`) to replace the repository's copy, but no `0.3.0-draft` teacher OpenAPI file was attached in this session (`/public/assets/aistudio/` still contains only `teacher-openapi_eb4b3ec8.yaml`, which is `0.2.0-draft`).
+    - Per contract rules, `/api/teacher-openapi.yaml` (`0.2.0-draft`) was **not** hand-edited.
+    - All required engine and UI features (`helpRequestId`, `helpRequestKind`, `helpRequestedAtMs` on `TeacherStudentRow`, cleared on resolve/exam end, stable roster ordering, adaptive 200-student tile grid, filter chips, wiggle/reduced-motion bell, bottom sheet actions, preset warning composer, vibration setting, and TalkBack semantics) were implemented and tested.
+    - **Action needed:** Attach `api/teacher-openapi.yaml` (`0.3.0-draft`) so it can be copied verbatim into `/api/teacher-openapi.yaml` and cross-checked against `TeacherStudentRow`.
+
+

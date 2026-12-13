@@ -1851,21 +1851,11 @@ class ExamEngine(
     } else {
       emptyMap()
     }
-    val openHelpRequestCount = if (exam != null) {
-      val rosterById = roster.associateBy { it.studentId }
-      val normalizedFilter = sectionFilter?.trim()?.takeIf { it.isNotEmpty() }
+    val openHelpRequests = if (exam != null) {
       helpRequestRepository.listHelpRequestsForExam(exam.examId)
         .filter { it.status == HelpRequestStatus.OPEN }
-        .count { req ->
-          if (normalizedFilter == null) {
-            true
-          } else {
-            val studentSec = rosterById[req.studentId]?.section?.trim().orEmpty()
-            studentSec.equals(normalizedFilter, ignoreCase = true)
-          }
-        }
     } else {
-      0
+      emptyList()
     }
     return TeacherDashboardBuilder.buildDashboard(
       exam = exam,
@@ -1878,7 +1868,7 @@ class ExamEngine(
       nowMs = now,
       disconnectThresholdMs = config.heartbeatDisconnectThresholdMs,
       sectionFilter = sectionFilter,
-      openHelpRequestCount = openHelpRequestCount,
+      openHelpRequests = openHelpRequests,
     )
   }
 

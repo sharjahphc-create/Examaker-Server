@@ -251,5 +251,56 @@
     <string name="dialog_question_csv_valid_summary">Ready to import %1$d question(s). Review warnings below before confirming.</string>
     <string name="dialog_question_csv_error_summary">Found %1$d error(s). Fix every row in your CSV file and try again (all-or-nothing import).</string>
     <string name="action_confirm_question_csv_import">Confirm Import</string>
+    <!-- Dashboard Grid & Student Tiles -->
+    <string name="dashboard_no_exam_title">No exam configured yet</string>
+    <string name="dashboard_fallback_status">Status: %1$s. Configure exam and import roster to begin.</string>
+    <string name="dashboard_join_code_label">Join code: %1$s</string>
+    <string name="dashboard_join_code_with_section">Join code: %1$s • Section %2$s</string>
+    <string name="dashboard_filter_all">All</string>
+    <string name="dashboard_filter_needs_help">Needs help (%1$d)</string>
+    <string name="dashboard_filter_needs_review">Needs review (%1$d)</string>
+    <string name="dashboard_filter_not_submitted">Not submitted</string>
+    <string name="dashboard_filter_submitted">Submitted</string>
+    <string name="dashboard_filter_not_logged_in">Not logged in</string>
+    <string name="dashboard_grid_empty_filter">No students match this filter.</string>
+    <string name="dashboard_help_alerts_vibrate">Help alerts: Vibrate</string>
+    <string name="dashboard_help_alerts_off">Help alerts: Off</string>
+    <string name="dashboard_help_alerts_cd">Toggle help alert vibration</string>
+    <string name="tile_status_not_logged_in">Not logged in</string>
+    <string name="tile_status_connected">Connected</string>
+    <string name="tile_status_disconnected">Disconnected</string>
+    <string name="tile_status_locked">Locked</string>
+    <string name="tile_status_submitted">Submitted</string>
+    <string name="tile_status_server_finalized">Finalized by server</string>
+    <string name="tile_answered_progress">Answered %1$d / %2$d</string>
+    <string name="cd_submitted">Submitted</string>
+    <string name="cd_server_finalized">Finalized by server</string>
+    <string name="cd_asking_for_help">asking for help</string>
+    <string name="talkback_tile_summary">%1$s, %2$s</string>
+    <string name="talkback_tile_summary_help">%1$s, %2$s, %3$s</string>
+    <string name="help_alert_snackbar">%1$s needs help</string>
+    <!-- Student Action Bottom Sheet -->
+    <string name="sheet_section_label">Section: %1$s</string>
+    <string name="sheet_extra_time_minutes">Extra time: +%1$d min</string>
+    <string name="sheet_extra_time_none">Extra time: None</string>
+    <string name="sheet_open_help_label">Open help request: %1$s</string>
+    <string name="sheet_action_send_warning">Send warning</string>
+    <string name="sheet_action_send_message">Send message</string>
+    <string name="sheet_action_resolve_help">Resolve help request</string>
+    <string name="sheet_action_review_answers">Review answers</string>
+    <string name="sheet_actions_title">Student actions</string>
+    <string name="dialog_confirm_unlock_title">Unlock %1$s?</string>
+    <string name="dialog_confirm_unlock_body">This clears the failed-PIN login lock so the student can sign in again.</string>
+    <string name="dialog_confirm_clear_not_me_title">Clear identity lock for %1$s?</string>
+    <string name="dialog_confirm_clear_not_me_body">Confirm you have verified the student\'s identity before clearing the \"Not me\" lock.</string>
+    <string name="dialog_targeted_warning_title">Send warning to %1$s</string>
+    <string name="dialog_targeted_message_title">Send message to %1$s</string>
+    <string name="warning_quick_focus_screen">Please focus on your own screen</string>
+    <string name="warning_quick_return_exam">Please return to the exam</string>
+    <string name="warning_quick_eyes_device">Please keep your eyes on your own device</string>
+    <string name="action_send_warning_confirm">Send warning</string>
+    <string name="action_send_message_confirm">Send message</string>
+    <string name="action_confirm">Confirm</string>
+    <string name="default_exam_title">Classroom Midterm</string>
 </resources>
 

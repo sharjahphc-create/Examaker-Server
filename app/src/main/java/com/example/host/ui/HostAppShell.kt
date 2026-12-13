@@ -87,6 +87,10 @@ data class TeacherCallbacks(
   val onShareActiveReviewPdf: (StudentReview) -> Unit = {},
   val onCleanupReviewPdfs: () -> Unit = {},
   val onExportSectionZip: (String?, Boolean, Boolean) -> Unit = { _, _, _ -> },
+  // Dashboard Grid callbacks
+  val onSelectDashboardFilter: (DashboardStudentFilter) -> Unit = {},
+  val onSetHelpAlertMode: (HelpAlertMode) -> Unit = {},
+  val onConsumeHelpAlert: (String) -> Unit = {},
 )
 
 data class CertificationCallbacks(
@@ -241,6 +245,10 @@ fun HostAppShell(
               currentDestination = HostDestination.READINESS
               onRefreshReadiness()
             },
+            onNavigateToStudentReview = { studentId ->
+              teacherCallbacks.onOpenStudentReview(studentId, false, false)
+              currentDestination = HostDestination.REVIEW
+            },
             onRefreshReadiness = onRefreshReadiness,
             onOpenBatterySettings = onOpenBatterySettings,
             teacherCallbacks = teacherCallbacks,
@@ -357,6 +365,10 @@ fun HostAppShell(
               currentDestination = HostDestination.READINESS
               onRefreshReadiness()
             },
+            onNavigateToStudentReview = { studentId ->
+              teacherCallbacks.onOpenStudentReview(studentId, false, false)
+              currentDestination = HostDestination.REVIEW
+            },
             onRefreshReadiness = onRefreshReadiness,
             onOpenBatterySettings = onOpenBatterySettings,
             teacherCallbacks = teacherCallbacks,
@@ -432,6 +444,7 @@ private fun ActiveDestinationContent(
   onRestoreBackup: (String) -> Unit,
   onNavigateToHost: () -> Unit,
   onOpenReadiness: () -> Unit,
+  onNavigateToStudentReview: (String) -> Unit,
   onRefreshReadiness: () -> Unit,
   onOpenBatterySettings: () -> Unit,
   teacherCallbacks: TeacherCallbacks,
@@ -466,6 +479,7 @@ private fun ActiveDestinationContent(
       state = state,
       callbacks = teacherCallbacks,
       onNavigateToHost = onNavigateToHost,
+      onOpenStudentReviewScreen = onNavigateToStudentReview,
       contentWindowInsets = childWindowInsets,
     )
 

@@ -130,6 +130,9 @@ data class TeacherStudentRow(
   val totalQuestions: Int,
   val submittedAtMs: Long? = null,
   val serverFinalized: Boolean = false,
+  val helpRequestId: String? = null,
+  val helpRequestKind: HelpRequestKind? = null,
+  val helpRequestedAtMs: Long? = null,
 )
 
 @Serializable

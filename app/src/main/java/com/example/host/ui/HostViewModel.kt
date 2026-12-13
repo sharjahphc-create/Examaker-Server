@@ -113,6 +113,10 @@ data class HostUiState(
   val zipExportProgress: Pair<Int, Int>? = null,
   val lastZipExportResult: SectionZipExportResult? = null,
   val pendingQuestionCsvPreview: QuestionCsvImportResult? = null,
+  // Dashboard Grid Milestone
+  val selectedDashboardFilter: DashboardStudentFilter = DashboardStudentFilter.ALL,
+  val helpAlertMode: HelpAlertMode = HelpAlertMode.VIBRATE,
+  val latestHelpAlert: HelpAlertEvent? = null,
 )
 
 private data class HostBusyFlags(
@@ -129,6 +133,12 @@ private data class CertificationUiState(
   val statusMessage: String? = null,
 )
 
+private data class DashboardGridControlsState(
+  val selectedFilter: DashboardStudentFilter = DashboardStudentFilter.ALL,
+  val helpAlertMode: HelpAlertMode = HelpAlertMode.VIBRATE,
+  val latestHelpAlert: HelpAlertEvent? = null,
+)
+
 class HostViewModel(application: Application) : AndroidViewModel(application) {
   private val nowTickMs = MutableStateFlow(System.currentTimeMillis())
   private val detectedLanIp = MutableStateFlow(LocalNetworkMonitor.resolveLocalLanIpv4Address(application))
@@ -138,6 +148,13 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   private val isBackupBusy = MutableStateFlow(false)
   private val isTeacherBusy = MutableStateFlow(false)
   private val certificationState = MutableStateFlow(CertificationUiState())
+  private val gridControlsState = MutableStateFlow(
+    DashboardGridControlsState(
+      helpAlertMode = HelpAlertPreferences.load(application),
+    ),
+  )
+  private val seenOpenHelpIds = LinkedHashSet<String>()
+  private var hasSeededHelpBaseline = false
   private var environmentObserverHandle: AutoCloseable? = null
 
   private val baseUiState = combine(
@@ -155,12 +172,16 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   val uiState: StateFlow<HostUiState> = combine(
     baseUiState,
     certificationState,
-  ) { base, cert ->
+    gridControlsState,
+  ) { base, cert, grid ->
     base.copy(
       diagnosticBenchmark = cert.benchmark,
       isDiagnosticRunning = cert.isRunning,
       certificationChecklist = cert.checklist,
       certificationStatusMessage = cert.statusMessage,
+      selectedDashboardFilter = grid.selectedFilter,
+      helpAlertMode = grid.helpAlertMode,
+      latestHelpAlert = grid.latestHelpAlert,
     )
   }.stateIn(
     scope = viewModelScope,
@@ -172,6 +193,8 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       probe = null,
       flags = HostBusyFlags(),
       cert = CertificationUiState(),
+    ).copy(
+      helpAlertMode = gridControlsState.value.helpAlertMode,
     ),
   )
 
@@ -202,6 +225,48 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
         tickCount++
         delay(2_000L)
       }
+    }
+    // Observe incoming dashboard refreshes to detect newly arrived open help requests
+    // using the existing dashboard refresh loop (no extra polling timer).
+    viewModelScope.launch {
+      HostController.status.collect { snapshot ->
+        val tiles = DashboardGridReducer.buildTiles(snapshot.dashboardSummary)
+        if (!snapshot.isTeacherUnlocked) {
+          seenOpenHelpIds.clear()
+          hasSeededHelpBaseline = false
+          return@collect
+        }
+        if (snapshot.dashboardSummary == null) return@collect
+        val openIdsNow = tiles.mapNotNull { it.helpRequestId }.toSet()
+        if (!hasSeededHelpBaseline) {
+          seenOpenHelpIds.addAll(openIdsNow)
+          hasSeededHelpBaseline = true
+          return@collect
+        }
+        val newlyOpened = DashboardGridReducer.detectNewHelpAlerts(seenOpenHelpIds, tiles)
+        seenOpenHelpIds.retainAll(openIdsNow)
+        seenOpenHelpIds.addAll(openIdsNow)
+        val newest = newlyOpened.lastOrNull()
+        if (newest != null) {
+          gridControlsState.value = gridControlsState.value.copy(latestHelpAlert = newest)
+        }
+      }
+    }
+  }
+
+  fun selectDashboardFilter(filter: DashboardStudentFilter) {
+    gridControlsState.value = gridControlsState.value.copy(selectedFilter = filter)
+  }
+
+  fun setHelpAlertMode(mode: HelpAlertMode) {
+    HelpAlertPreferences.save(getApplication(), mode)
+    gridControlsState.value = gridControlsState.value.copy(helpAlertMode = mode)
+  }
+
+  fun consumeHelpAlert(requestId: String) {
+    val current = gridControlsState.value
+    if (current.latestHelpAlert?.requestId == requestId) {
+      gridControlsState.value = current.copy(latestHelpAlert = null)
     }
   }
 

@@ -290,6 +290,9 @@ class MainActivity : ComponentActivity() {
                 .ifBlank { "section" }
               exportSectionZipLauncher.launch("exammaker_reviews_${secSlug}.zip")
             },
+            onSelectDashboardFilter = hostViewModel::selectDashboardFilter,
+            onSetHelpAlertMode = hostViewModel::setHelpAlertMode,
+            onConsumeHelpAlert = hostViewModel::consumeHelpAlert,
           ),
           certificationCallbacks = CertificationCallbacks(
             onRunDiagnosticBenchmark = hostViewModel::runOnDeviceDiagnosticBenchmark,
