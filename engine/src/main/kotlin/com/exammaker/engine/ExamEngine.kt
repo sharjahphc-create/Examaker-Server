@@ -318,14 +318,7 @@ class ExamEngine(
             actorId = freshEntry.studentId,
             summary = "Login blocked because an active session already exists.",
           )
-          throw EngineException(
-            httpStatus = 409,
-            error = ErrorResponse(
-              code = ErrorCode.SESSION_EXISTS,
-              message = "A session is already active. Ask your teacher to approve replacement.",
-              retryable = false,
-            ),
-          )
+          return@runInTransaction null to null
         }
         val revokedOld = existingSession.copy(
           revokedAtMs = now,
@@ -400,6 +393,16 @@ class ExamEngine(
         receiptPublicKey = receiptPublicKey,
       )
       loginResp to replaced
+    }
+    if (response == null) {
+      throw EngineException(
+        httpStatus = 409,
+        error = ErrorResponse(
+          code = ErrorCode.SESSION_EXISTS,
+          message = "A session is already active. Ask your teacher to approve replacement.",
+          retryable = false,
+        ),
+      )
     }
     if (replacedSession != null) {
       onLiveEvent(
@@ -582,6 +585,17 @@ class ExamEngine(
         ?: throw unauthorizedException(ErrorCode.SESSION_EXPIRED)
       val freshRuntime = examRepository.getRuntimeState()
       requireExamAcceptingAnswers(freshRuntime.status)
+
+      val existingSubmission = submissionRepository.findSubmissionByStudent(exam.examId, freshSession.studentId)
+      if (existingSubmission != null) {
+        val allDuplicates = request.events.all { ev ->
+          answerRepository.findEvent(freshSession.sessionId, ev.eventId) != null
+        }
+        if (!allDuplicates) {
+          throw examStateException(ErrorCode.EXAM_ENDED, "Exam has already been submitted for this student.")
+        }
+      }
+
       val rosterEntry = rosterRepository.findByStudentId(freshSession.studentId)
       val studentDeadlineMs = computeStudentDeadlineMs(freshRuntime, rosterEntry)
       val questionsById = exam.questions.associateBy { it.questionId }
@@ -1255,7 +1269,7 @@ class ExamEngine(
     val now = clock.nowMs()
     val adminId = authenticateAdmin(adminToken, now)
     validateAdminPasswordStrength(newPassword)
-    txRunner.runInTransaction {
+    val changed = txRunner.runInTransaction {
       val existing = adminCredentialRepository.getAdminPasswordRecord()
         ?: throw EngineException(
           httpStatus = 404,
@@ -1269,14 +1283,7 @@ class ExamEngine(
           actorId = adminId,
           summary = "Rejected admin password change due to incorrect current password.",
         )
-        throw EngineException(
-          httpStatus = 401,
-          error = ErrorResponse(
-            code = ErrorCode.INVALID_CREDENTIALS,
-            message = "Current password is not correct.",
-            retryable = false,
-          ),
-        )
+        return@runInTransaction false
       }
       val newSalt = pinHasher.newSaltHex()
       val newHash = pinHasher.hashPin(newPassword, newSalt)
@@ -1295,6 +1302,17 @@ class ExamEngine(
         actorType = "TEACHER_ADMIN",
         actorId = adminId,
         summary = "Teacher admin password updated.",
+      )
+      true
+    }
+    if (!changed) {
+      throw EngineException(
+        httpStatus = 401,
+        error = ErrorResponse(
+          code = ErrorCode.INVALID_CREDENTIALS,
+          message = "Current password is not correct.",
+          retryable = false,
+        ),
       )
     }
   }
@@ -2337,20 +2355,20 @@ class ExamEngine(
       val updated = if (existing.status == HelpRequestStatus.RESOLVED) {
         existing
       } else {
+        teacherAlertRepository.listAlerts()
+          .filter { it.studentId == existing.studentId && it.type == TeacherAlertType.HELP_REQUEST && !it.resolved }
+          .forEach { teacherAlertRepository.saveAlert(it.copy(resolved = true)) }
+        auditRepository.appendAudit(
+          timestampMs = now,
+          eventType = "HELP_REQUEST_RESOLVED",
+          actorType = "TEACHER_ADMIN",
+          actorId = adminId,
+          summary = "Resolved help request ${existing.requestId} for ${existing.studentId}.",
+        )
         existing.copy(status = HelpRequestStatus.RESOLVED, resolvedAtMs = now).also {
           helpRequestRepository.saveHelpRequest(it)
         }
       }
-      teacherAlertRepository.listAlerts()
-        .filter { it.studentId == existing.studentId && it.type == TeacherAlertType.HELP_REQUEST && !it.resolved }
-        .forEach { teacherAlertRepository.saveAlert(it.copy(resolved = true)) }
-      auditRepository.appendAudit(
-        timestampMs = now,
-        eventType = "HELP_REQUEST_RESOLVED",
-        actorType = "TEACHER_ADMIN",
-        actorId = adminId,
-        summary = "Resolved help request ${existing.requestId} for ${existing.studentId}.",
-      )
       val student = rosterRepository.findByStudentId(existing.studentId)
       HelpRequestRow(
         requestId = updated.requestId,
@@ -2507,13 +2525,15 @@ class ExamEngine(
     if (adminRecord == null) {
       val studentSession = sessionRepository.findSessionByTokenHash(tokenHash)
       if (studentSession != null) {
-        auditRepository.appendAudit(
-          timestampMs = nowMs,
-          eventType = "STUDENT_TOKEN_REJECTED_ON_ADMIN",
-          actorType = "STUDENT",
-          actorId = studentSession.studentId,
-          summary = "Rejected student session token on teacher/admin operation.",
-        )
+        txRunner.runInTransaction {
+          auditRepository.appendAudit(
+            timestampMs = nowMs,
+            eventType = "STUDENT_TOKEN_REJECTED_ON_ADMIN",
+            actorType = "STUDENT",
+            actorId = studentSession.studentId,
+            summary = "Rejected student session token on teacher/admin operation.",
+          )
+        }
       }
       throw EngineException(
         httpStatus = 403,

@@ -182,7 +182,8 @@ fun Application.configureExamMakerRoutes(
         ),
       )
     }
-    exception<Throwable> { call, _ ->
+    exception<Throwable> { call, cause ->
+      onStructuredLog("ERROR ${call.request.httpMethod.value} ${call.request.path()} -> 500: ${cause.javaClass.simpleName} (${cause.message?.take(120)})")
       call.respond(
         HttpStatusCode.InternalServerError,
         ErrorResponse(

@@ -85,7 +85,12 @@ data class BackupBundlePayload(
   val lifecycleEvents: List<BackupLifecycleEvent>,
   val teacherMessages: List<BackupTeacherMessage> = emptyList(),
   val helpRequests: List<BackupHelpRequest> = emptyList(),
-)
+) {
+  companion object {
+    const val CURRENT_SCHEMA_VERSION = 2
+    val SUPPORTED_SCHEMA_VERSIONS: IntRange = 1..CURRENT_SCHEMA_VERSION
+  }
+}
 
 @Serializable
 data class BackupAnswerKey(

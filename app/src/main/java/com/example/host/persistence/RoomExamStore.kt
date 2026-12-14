@@ -286,76 +286,44 @@ class RoomExamStore(
     actorType: String,
     actorId: String?,
     summary: String,
-  ): AuditEntry {
-    val last = dao.findLastAuditEntry()
-    val nextIndex = if (last == null) 0L else last.entryIndex + 1L
-    val prevHash = last?.entryHashHex ?: AuditChainHasher.GENESIS_HASH_HEX
-    val entryHash = AuditChainHasher.computeEntryHash(
-      index = nextIndex,
-      timestampMs = timestampMs,
-      eventType = eventType,
-      actorType = actorType,
-      actorId = actorId,
-      summary = summary,
-      previousHashHex = prevHash,
+  ): AuditEntry = writeQueueLock.withLock {
+    AuditChainHasher.validateAppendInputs(timestampMs, eventType, actorType)
+    database.runInTransaction(
+      Callable {
+        val last = dao.findLastAuditEntry()
+        val nextIndex = if (last == null) 0L else last.entryIndex + 1L
+        val prevHash = last?.entryHashHex ?: AuditChainHasher.GENESIS_HASH_HEX
+        val entryHash = AuditChainHasher.computeEntryHash(
+          index = nextIndex,
+          timestampMs = timestampMs,
+          eventType = eventType,
+          actorType = actorType,
+          actorId = actorId,
+          summary = summary,
+          previousHashHex = prevHash,
+        )
+        val entity = AuditEntryEntity(
+          entryIndex = nextIndex,
+          timestampMs = timestampMs,
+          eventType = eventType,
+          actorType = actorType,
+          actorId = actorId,
+          summary = summary,
+          previousHashHex = prevHash,
+          entryHashHex = entryHash,
+        )
+        dao.insertAuditEntry(entity)
+        entity.toDomain()
+      },
     )
-    val entity = AuditEntryEntity(
-      entryIndex = nextIndex,
-      timestampMs = timestampMs,
-      eventType = eventType,
-      actorType = actorType,
-      actorId = actorId,
-      summary = summary,
-      previousHashHex = prevHash,
-      entryHashHex = entryHash,
-    )
-    dao.insertAuditEntry(entity)
-    return entity.toDomain()
   }
 
   override fun listAuditEntries(): List<AuditEntry> =
     dao.listAuditEntries().map { it.toDomain() }
 
-  override fun verifyChain(): AuditChainVerificationResult {
-    val entries = dao.listAuditEntries()
-    var expectedPrev = AuditChainHasher.GENESIS_HASH_HEX
-    for ((i, entry) in entries.withIndex()) {
-      if (entry.entryIndex != i.toLong()) {
-        return AuditChainVerificationResult(
-          valid = false,
-          checkedEntries = i + 1,
-          brokenAtIndex = entry.entryIndex,
-          reason = "Index mismatch at position $i",
-        )
-      }
-      if (entry.previousHashHex != expectedPrev) {
-        return AuditChainVerificationResult(
-          valid = false,
-          checkedEntries = i + 1,
-          brokenAtIndex = entry.entryIndex,
-          reason = "Previous hash mismatch at index ${entry.entryIndex}",
-        )
-      }
-      val recomputed = AuditChainHasher.computeEntryHash(
-        index = entry.entryIndex,
-        timestampMs = entry.timestampMs,
-        eventType = entry.eventType,
-        actorType = entry.actorType,
-        actorId = entry.actorId,
-        summary = entry.summary,
-        previousHashHex = entry.previousHashHex,
-      )
-      if (recomputed != entry.entryHashHex) {
-        return AuditChainVerificationResult(
-          valid = false,
-          checkedEntries = i + 1,
-          brokenAtIndex = entry.entryIndex,
-          reason = "Entry hash mismatch at index ${entry.entryIndex}",
-        )
-      }
-      expectedPrev = entry.entryHashHex
-    }
-    return AuditChainVerificationResult(valid = true, checkedEntries = entries.size)
+  override fun verifyChain(): AuditChainVerificationResult = writeQueueLock.withLock {
+    val entries = dao.listAuditEntries().map { it.toDomain() }
+    AuditChainHasher.verifyEntries(entries)
   }
 
   // --- TeacherAlertRepository ---
@@ -636,7 +604,27 @@ class RoomExamStore(
       issues.add("SQLite foreign_key_check found $fkViolationCount violation(s).")
     }
 
-    val auditResult = verifyChain()
+    val rosterCount = dao.countRoster()
+    val sessionCount = dao.countSessions()
+    val answerEventCount = dao.countAnswerEvents()
+    val submissionCount = dao.countSubmissions()
+    val auditEntryCount = dao.countAuditEntries()
+
+    val rawAuditResult = verifyChain()
+    val auditResult = if (
+      rawAuditResult.valid &&
+      auditEntryCount == 0 &&
+      (sessionCount > 0 || answerEventCount > 0 || submissionCount > 0)
+    ) {
+      AuditChainVerificationResult(
+        valid = false,
+        checkedEntries = 0,
+        brokenAtIndex = 0L,
+        reason = "Audit log is empty despite recorded exam activity (sessions=$sessionCount, answers=$answerEventCount, submissions=$submissionCount).",
+      )
+    } else {
+      rawAuditResult
+    }
     if (!auditResult.valid) {
       issues.add("Audit chain broken at index ${auditResult.brokenAtIndex}: ${auditResult.reason}")
     }
@@ -655,11 +643,11 @@ class RoomExamStore(
       examId = examDef?.examId,
       examTitle = examDef?.title,
       examStatus = runtime.status,
-      rosterCount = dao.countRoster(),
-      sessionCount = dao.countSessions(),
-      answerEventCount = dao.countAnswerEvents(),
-      submissionCount = dao.countSubmissions(),
-      auditEntryCount = dao.countAuditEntries(),
+      rosterCount = rosterCount,
+      sessionCount = sessionCount,
+      answerEventCount = answerEventCount,
+      submissionCount = submissionCount,
+      auditEntryCount = auditEntryCount,
       recoveredAtMs = nowMs,
       issues = issues,
     )

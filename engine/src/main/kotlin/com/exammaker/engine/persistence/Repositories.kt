@@ -132,6 +132,17 @@ interface BackupSnapshotPort {
 
 object AuditChainHasher {
   val GENESIS_HASH_HEX: String = "0".repeat(64)
+  private val HEX_64_REGEX = Regex("^[0-9a-f]{64}$")
+
+  fun validateAppendInputs(
+    timestampMs: Long,
+    eventType: String,
+    actorType: String,
+  ) {
+    require(timestampMs >= 0L) { "Audit entry timestampMs must be non-negative (was $timestampMs)." }
+    require(eventType.isNotBlank()) { "Audit entry eventType must not be blank." }
+    require(actorType.isNotBlank()) { "Audit entry actorType must not be blank." }
+  }
 
   fun computeEntryHash(
     index: Long,
@@ -152,5 +163,94 @@ object AuditChainHasher {
       previousHashHex,
     ).joinToString(separator = "\n")
     return Sha256.hashUtf8Hex(canonical)
+  }
+
+  /**
+   * Verifies every structural and cryptographic invariant of an ordered audit log:
+   * - Strict contiguous 0-based indexing (no gaps, duplicates, or head truncation)
+   * - Non-negative timestamps and non-blank eventType/actorType
+   * - Well-formed 64-character lowercase SHA-256 hex digests
+   * - Exact previousHashHex chaining starting from [GENESIS_HASH_HEX]
+   * - Exact recomputed SHA-256 entryHashHex match for every entry
+   */
+  fun verifyEntries(entries: List<AuditEntry>): AuditChainVerificationResult {
+    var expectedPrev = GENESIS_HASH_HEX
+    for ((i, entry) in entries.withIndex()) {
+      if (entry.index != i.toLong()) {
+        return AuditChainVerificationResult(
+          valid = false,
+          checkedEntries = i + 1,
+          brokenAtIndex = entry.index,
+          reason = "Index mismatch at position $i (found ${entry.index})",
+        )
+      }
+      if (entry.timestampMs < 0L) {
+        return AuditChainVerificationResult(
+          valid = false,
+          checkedEntries = i + 1,
+          brokenAtIndex = entry.index,
+          reason = "Invalid negative timestamp at index ${entry.index}",
+        )
+      }
+      if (entry.eventType.isBlank()) {
+        return AuditChainVerificationResult(
+          valid = false,
+          checkedEntries = i + 1,
+          brokenAtIndex = entry.index,
+          reason = "Blank eventType at index ${entry.index}",
+        )
+      }
+      if (entry.actorType.isBlank()) {
+        return AuditChainVerificationResult(
+          valid = false,
+          checkedEntries = i + 1,
+          brokenAtIndex = entry.index,
+          reason = "Blank actorType at index ${entry.index}",
+        )
+      }
+      if (!HEX_64_REGEX.matches(entry.previousHashHex)) {
+        return AuditChainVerificationResult(
+          valid = false,
+          checkedEntries = i + 1,
+          brokenAtIndex = entry.index,
+          reason = "Malformed previous hash at index ${entry.index}",
+        )
+      }
+      if (entry.previousHashHex != expectedPrev) {
+        return AuditChainVerificationResult(
+          valid = false,
+          checkedEntries = i + 1,
+          brokenAtIndex = entry.index,
+          reason = "Previous hash mismatch at index ${entry.index}",
+        )
+      }
+      if (!HEX_64_REGEX.matches(entry.entryHashHex)) {
+        return AuditChainVerificationResult(
+          valid = false,
+          checkedEntries = i + 1,
+          brokenAtIndex = entry.index,
+          reason = "Malformed entry hash at index ${entry.index}",
+        )
+      }
+      val recomputed = computeEntryHash(
+        index = entry.index,
+        timestampMs = entry.timestampMs,
+        eventType = entry.eventType,
+        actorType = entry.actorType,
+        actorId = entry.actorId,
+        summary = entry.summary,
+        previousHashHex = entry.previousHashHex,
+      )
+      if (recomputed != entry.entryHashHex) {
+        return AuditChainVerificationResult(
+          valid = false,
+          checkedEntries = i + 1,
+          brokenAtIndex = entry.index,
+          reason = "Entry hash mismatch at index ${entry.index}",
+        )
+      }
+      expectedPrev = entry.entryHashHex
+    }
+    return AuditChainVerificationResult(valid = true, checkedEntries = entries.size)
   }
 }

@@ -197,7 +197,7 @@ object HostController {
 
   private class ContextBoundReceiptKeyProvider : ReceiptKeyProvider {
     @Volatile
-    var delegate: AndroidKeystoreReceiptKeyProvider? = null
+    var delegate: ReceiptKeyProvider? = null
 
     override fun getOrCreateKeyPair(allowCreate: Boolean): Ed25519KeyPair {
       val target = delegate ?: throw ReceiptKeyException(
@@ -243,6 +243,32 @@ object HostController {
 
   private fun requireBackupService(): ExamBackupService =
     backupServiceInstance ?: throw IllegalStateException("HostController ExamBackupService is not initialized yet.")
+
+  @androidx.annotation.VisibleForTesting
+  @Synchronized
+  fun resetForTesting() {
+    try {
+      roomStore?.close()
+      database?.close()
+    } catch (_: Exception) {
+    }
+    database = null
+    roomStore = null
+    engineInstance = null
+    backupServiceInstance = null
+    activeAdminToken = null
+    inMemoryAutoBackupPassphrase = null
+    pendingQuestionCsvRawText = null
+    adminPasswordStore = null
+    receiptKeyProviderProxy.delegate = null
+    tlsCertificateProviderProxy.delegate = null
+    _status.value = ServerStatusSnapshot()
+  }
+
+  @androidx.annotation.VisibleForTesting
+  fun setReceiptKeyProviderForTesting(provider: ReceiptKeyProvider?) {
+    receiptKeyProviderProxy.delegate = provider
+  }
 
   /**
    * Initializes app-private SQLite WAL storage, Keystore providers, startup integrity checks,
@@ -291,6 +317,8 @@ object HostController {
             }
             liveHub.dispatch(event)
           },
+          teacherMessageRepository = store,
+          helpRequestRepository = store,
         )
         backupServiceInstance = ExamBackupService(
           txRunner = store,
@@ -314,17 +342,23 @@ object HostController {
 
     val store = requireRoomStore()
     val eng = requireEngine()
+    val currentExamStatus = store.getRuntimeState().status
 
     var pk: String? = _status.value.receiptPublicKeyBase64Url
     var fp: String? = _status.value.tlsFingerprintHex
 
     val rProvider = receiptKeyProviderProxy.delegate
-    if (rProvider != null && rProvider.hasPersistedKey()) {
+    val hasKey = (rProvider as? AndroidKeystoreReceiptKeyProvider)?.hasPersistedKey() ?: (rProvider != null)
+    if (rProvider != null && hasKey) {
       try {
         pk = rProvider.getOrCreateKeyPair(allowCreate = false).publicKeyBase64Url()
       } catch (e: ReceiptKeyException) {
         reportCriticalFailure("Signing key error (fail-closed): ${e.message}")
       }
+    } else if (currentExamStatus != ExamStatus.NOT_STARTED) {
+      reportCriticalFailure(
+        "Signing key error (fail-closed): Receipt signing key file is missing while exam is ${currentExamStatus.name}.",
+      )
     }
 
     val tProvider = tlsCertificateProviderProxy.delegate
@@ -338,7 +372,6 @@ object HostController {
 
     val report = store.runIntegrityAndRecoveryCheck()
     val readiness = HostReadinessProbe.captureAndEvaluate(appCtx)
-    val currentExamStatus = store.getRuntimeState().status
     val configured = eng.isAdminPasswordConfigured()
     val detectedIp = LocalNetworkMonitor.resolveLocalLanIpv4Address(appCtx)
     val effectiveCode = store.getExamDefinition()?.joinCode ?: _status.value.pairingJoinCode
@@ -367,7 +400,7 @@ object HostController {
         pairingJoinCode = effectiveCode,
         isAdminPasswordConfigured = configured,
         isTeacherUnlocked = activeAdminToken != null,
-        persistenceReady = true,
+        persistenceReady = report.isHealthy,
         recoveryReport = report,
         backupFolderUri = savedFolderUri,
         hasAutoBackupPassphrase = !inMemoryAutoBackupPassphrase.isNullOrEmpty(),
@@ -551,7 +584,8 @@ object HostController {
     if (activeAdminToken == null) {
       return Result.failure(IllegalStateException("Unlock teacher controls before restoring a backup."))
     }
-    if (_status.value.state == HostRuntimeState.RUNNING) {
+    val currentState = _status.value.state
+    if (currentState != HostRuntimeState.STOPPED && currentState != HostRuntimeState.ERROR) {
       val msg = "Stop the server before restoring a backup."
       _status.value = _status.value.copy(backupErrorMessage = msg)
       return Result.failure(IllegalStateException(msg))
@@ -572,6 +606,13 @@ object HostController {
       val effectiveCode = store.getExamDefinition()?.joinCode ?: _status.value.pairingJoinCode
       _status.value = rebuildDerivedPairing(
         _status.value.copy(
+          state = if (report.isHealthy) HostRuntimeState.STOPPED else HostRuntimeState.ERROR,
+          persistenceReady = report.isHealthy,
+          errorMessage = if (report.isHealthy) {
+            null
+          } else {
+            "Restored database integrity check failed: ${report.issues.joinToString("; ")}"
+          },
           pairingJoinCode = effectiveCode,
           recoveryReport = report,
           examStatus = restoredStatus,
@@ -1195,6 +1236,10 @@ object HostController {
       _status.value = current.copy(
         adminAuthError = "Unlock with teacher password before starting the server.",
       )
+      return
+    }
+    if (current.state == HostRuntimeState.ERROR || roomStore == null || !current.persistenceReady) {
+      reportCriticalFailure("Cannot start server: persistence is unavailable or in error state (${current.errorMessage ?: "fail-closed"}).")
       return
     }
     if (current.recoveryReport != null && !current.recoveryReport.isHealthy) {

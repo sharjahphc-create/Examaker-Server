@@ -276,6 +276,7 @@ class InMemoryExamStore :
     actorId: String?,
     summary: String,
   ): AuditEntry = lock.withLock {
+    AuditChainHasher.validateAppendInputs(timestampMs, eventType, actorType)
     val index = auditEntries.size.toLong()
     val prevHash = auditEntries.lastOrNull()?.entryHashHex ?: AuditChainHasher.GENESIS_HASH_HEX
     val entryHash = AuditChainHasher.computeEntryHash(
@@ -306,44 +307,7 @@ class InMemoryExamStore :
   }
 
   override fun verifyChain(): AuditChainVerificationResult = lock.withLock {
-    var expectedPrev = AuditChainHasher.GENESIS_HASH_HEX
-    for ((i, entry) in auditEntries.withIndex()) {
-      if (entry.index != i.toLong()) {
-        return@withLock AuditChainVerificationResult(
-          valid = false,
-          checkedEntries = i + 1,
-          brokenAtIndex = entry.index,
-          reason = "Index mismatch at position $i",
-        )
-      }
-      if (entry.previousHashHex != expectedPrev) {
-        return@withLock AuditChainVerificationResult(
-          valid = false,
-          checkedEntries = i + 1,
-          brokenAtIndex = entry.index,
-          reason = "Previous hash mismatch at index ${entry.index}",
-        )
-      }
-      val recomputed = AuditChainHasher.computeEntryHash(
-        index = entry.index,
-        timestampMs = entry.timestampMs,
-        eventType = entry.eventType,
-        actorType = entry.actorType,
-        actorId = entry.actorId,
-        summary = entry.summary,
-        previousHashHex = entry.previousHashHex,
-      )
-      if (recomputed != entry.entryHashHex) {
-        return@withLock AuditChainVerificationResult(
-          valid = false,
-          checkedEntries = i + 1,
-          brokenAtIndex = entry.index,
-          reason = "Entry hash mismatch at index ${entry.index}",
-        )
-      }
-      expectedPrev = entry.entryHashHex
-    }
-    AuditChainVerificationResult(valid = true, checkedEntries = auditEntries.size)
+    AuditChainHasher.verifyEntries(auditEntries)
   }
 
   fun tamperAuditEntryForTest(index: Int, transform: (AuditEntry) -> AuditEntry) = lock.withLock {

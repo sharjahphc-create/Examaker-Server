@@ -839,7 +839,12 @@ private fun ServerControlPanel(
         }
       }
 
-      val blockedFromStarting = !isRunning && state.readinessReport?.canStartServer == false
+      val blockedFromStarting = !isRunning && (
+        state.readinessReport?.canStartServer == false ||
+          !state.errorMessage.isNullOrBlank() ||
+          state.runtimeState == HostRuntimeState.ERROR ||
+          !state.persistenceReady
+      )
 
       Button(
         onClick = { if (isRunning) onStopServer() else onStartServer() },

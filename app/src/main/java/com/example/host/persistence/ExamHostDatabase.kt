@@ -11,6 +11,14 @@ import java.io.File
 
 class ActiveExamMigrationBlockedException(message: String) : IllegalStateException(message)
 
+class DatabaseInspectionException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
+class IncompatibleDatabaseVersionException(message: String) : IllegalStateException(message)
+
+class DatabaseCorruptException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
+class DatabaseMigrationValidationException(message: String) : IllegalStateException(message)
+
 @Database(
   entities = [
     ExamDefinitionEntity::class,
@@ -38,6 +46,24 @@ abstract class ExamHostDatabase : RoomDatabase() {
   companion object {
     const val DATABASE_NAME = "exammaker_host.db"
     const val CURRENT_VERSION = 4
+
+    val REQUIRED_TABLES_V4 = setOf(
+      "exam_definition",
+      "exam_runtime_state",
+      "roster_entries",
+      "student_sessions",
+      "answer_events",
+      "accepted_answers",
+      "submissions",
+      "audit_entries",
+      "teacher_alerts",
+      "lifecycle_events",
+      "admin_tokens",
+      "host_meta",
+      "backup_history",
+      "teacher_messages",
+      "help_requests",
+    )
 
     /**
      * Real versioned migration from v1 (initial exam host tables) to v2:
@@ -135,26 +161,90 @@ abstract class ExamHostDatabase : RoomDatabase() {
 
     /**
      * Guards against running SQLite schema migrations while an exam is ACTIVE
-     * (handover Section 4.4: "Never run migrations while an exam is active").
+     * and ensures fail-closed inspection of any existing database file.
+     *
+     * Rules enforced:
+     * 1. Inspection failures fail closed: unreadable, locked, or corrupt databases throw specific exceptions.
+     * 2. An unreadable, locked, or corrupted database is NEVER treated as safe.
+     * 3. Downgrades (existingVersion > targetVersion) are prohibited.
+     * 4. Unversioned databases (version 0) with existing user tables are prohibited.
+     * 5. When migration is required (existingVersion in 1 until targetVersion), verifies exam_runtime_state.
+     *    If query fails or exam is ACTIVE, migration is blocked immediately.
+     *
+     * Returns the detected existing schema version, or null for a fresh installation.
      */
-    fun assertMigrationSafe(dbFile: File, targetVersion: Int = CURRENT_VERSION) {
-      if (!dbFile.exists() || dbFile.length() == 0L) return
+    fun assertMigrationSafe(dbFile: File, targetVersion: Int = CURRENT_VERSION): Int? {
+      if (!dbFile.exists() || dbFile.length() == 0L) return null
+
       val raw = try {
         SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
-      } catch (_: Exception) {
-        return
+      } catch (e: Exception) {
+        throw DatabaseInspectionException(
+          "Database at '${dbFile.name}' exists (${dbFile.length()} bytes) but cannot be opened for safety inspection (fail-closed): ${e.message}",
+          e,
+        )
       }
+
       raw.use { sqlite ->
+        // Run quick_check before deciding migration safety
+        try {
+          sqlite.rawQuery("PRAGMA quick_check(1)", null).use { cursor ->
+            if (cursor.moveToFirst()) {
+              val checkResult = cursor.getString(0)
+              if (!checkResult.equals("ok", ignoreCase = true)) {
+                throw DatabaseCorruptException(
+                  "Database at '${dbFile.name}' failed pre-migration quick_check: $checkResult",
+                )
+              }
+            }
+          }
+        } catch (e: DatabaseCorruptException) {
+          throw e
+        } catch (e: Exception) {
+          throw DatabaseInspectionException(
+            "Database at '${dbFile.name}' inspection failed during PRAGMA quick_check: ${e.message}",
+            e,
+          )
+        }
+
         val existingVersion = sqlite.version
+
+        if (existingVersion > targetVersion) {
+          throw IncompatibleDatabaseVersionException(
+            "Database schema version $existingVersion is newer than supported version $targetVersion. Downgrade is prohibited to prevent data loss.",
+          )
+        }
+
+        if (existingVersion == 0) {
+          val tableCount = try {
+            sqlite.rawQuery(
+              "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'android_%' AND name NOT LIKE 'sqlite_%'",
+              null,
+            ).use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
+          } catch (e: Exception) {
+            throw DatabaseInspectionException("Failed to inspect tables in unversioned database: ${e.message}", e)
+          }
+          if (tableCount > 0) {
+            throw DatabaseInspectionException(
+              "Database has version 0 but contains $tableCount existing tables. Unversioned database with data cannot be safely migrated.",
+            )
+          }
+        }
+
         if (existingVersion in 1 until targetVersion) {
-          val status = runCatching {
+          val status = try {
             sqlite.rawQuery(
               "SELECT status FROM exam_runtime_state WHERE singletonId = 1 LIMIT 1",
               null,
             ).use { cursor ->
               if (cursor.moveToFirst()) cursor.getString(0) else null
             }
-          }.getOrNull()
+          } catch (e: Exception) {
+            throw DatabaseInspectionException(
+              "Database inspection failed while verifying exam_runtime_state before migration from v$existingVersion to v$targetVersion: ${e.message}",
+              e,
+            )
+          }
           if (status == "ACTIVE") {
             throw ActiveExamMigrationBlockedException(
               "Database migration from v$existingVersion to v$targetVersion is blocked while an exam is ACTIVE. " +
@@ -162,6 +252,75 @@ abstract class ExamHostDatabase : RoomDatabase() {
             )
           }
         }
+
+        return existingVersion
+      }
+    }
+
+    /**
+     * Preserves a full copy of the original pre-migration database files on disk
+     * before running any schema migration.
+     */
+    fun createPreMigrationBackup(dbFile: File, fromVersion: Int): File {
+      val backupFile = File(dbFile.parentFile, "${dbFile.name}.pre_migration_v${fromVersion}.bak")
+      dbFile.copyTo(backupFile, overwrite = true)
+      val walFile = File(dbFile.path + "-wal")
+      if (walFile.exists() && walFile.length() > 0L) {
+        val walBackup = File(dbFile.parentFile, "${dbFile.name}-wal.pre_migration_v${fromVersion}.bak")
+        walFile.copyTo(walBackup, overwrite = true)
+      }
+      val shmFile = File(dbFile.path + "-shm")
+      if (shmFile.exists() && shmFile.length() > 0L) {
+        val shmBackup = File(dbFile.parentFile, "${dbFile.name}-shm.pre_migration_v${fromVersion}.bak")
+        shmFile.copyTo(shmBackup, overwrite = true)
+      }
+      return backupFile
+    }
+
+    /**
+     * Validates database schema, integrity, and foreign keys immediately after opening or migrating.
+     */
+    fun validateOpenDatabase(db: ExamHostDatabase, targetVersion: Int = CURRENT_VERSION) {
+      val sqlite = db.openHelper.writableDatabase
+      val actualVersion = sqlite.version
+      if (actualVersion != targetVersion) {
+        throw DatabaseMigrationValidationException(
+          "Post-migration validation failed: expected database version $targetVersion but found $actualVersion",
+        )
+      }
+
+      sqlite.query("PRAGMA quick_check(1)").use { cursor ->
+        if (cursor.moveToFirst()) {
+          val res = cursor.getString(0)
+          if (!res.equals("ok", ignoreCase = true)) {
+            throw DatabaseCorruptException("Post-migration quick_check failed: $res")
+          }
+        }
+      }
+
+      val existingTables = mutableSetOf<String>()
+      sqlite.query("SELECT name FROM sqlite_master WHERE type='table'").use { cursor ->
+        while (cursor.moveToNext()) {
+          existingTables.add(cursor.getString(0))
+        }
+      }
+      val missing = REQUIRED_TABLES_V4 - existingTables
+      if (missing.isNotEmpty()) {
+        throw DatabaseMigrationValidationException(
+          "Post-migration schema validation failed: missing required tables $missing",
+        )
+      }
+
+      var fkViolations = 0
+      sqlite.query("PRAGMA foreign_key_check").use { cursor ->
+        while (cursor.moveToNext()) {
+          fkViolations++
+        }
+      }
+      if (fkViolations > 0) {
+        throw DatabaseMigrationValidationException(
+          "Post-migration validation detected $fkViolations foreign key violation(s).",
+        )
       }
     }
 
@@ -171,13 +330,29 @@ abstract class ExamHostDatabase : RoomDatabase() {
     ): ExamHostDatabase {
       val appCtx = context.applicationContext
       val dbFile = appCtx.getDatabasePath(dbName)
-      assertMigrationSafe(dbFile, CURRENT_VERSION)
+      val preMigrationVersion = assertMigrationSafe(dbFile, CURRENT_VERSION)
 
-      return Room.databaseBuilder(appCtx, ExamHostDatabase::class.java, dbName)
+      if (preMigrationVersion != null && preMigrationVersion in 1 until CURRENT_VERSION) {
+        createPreMigrationBackup(dbFile, preMigrationVersion)
+      }
+
+      val db = Room.databaseBuilder(appCtx, ExamHostDatabase::class.java, dbName)
         .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
         .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
         .addCallback(sqlitePragmasCallback())
         .build()
+
+      try {
+        validateOpenDatabase(db, CURRENT_VERSION)
+      } catch (e: Exception) {
+        try {
+          db.close()
+        } catch (_: Exception) {
+        }
+        throw e
+      }
+
+      return db
     }
 
     private fun sqlitePragmasCallback(): Callback = object : Callback() {

@@ -374,9 +374,13 @@ class Pbkdf2HmacSha256PinHasher(
   }
 
   override fun verifyPin(pin: String, saltHex: String, expectedHashHex: String): Boolean {
-    val actual = hashPin(pin, saltHex).hexToBytes()
     val expected = try {
       expectedHashHex.hexToBytes()
+    } catch (_: IllegalArgumentException) {
+      return false
+    }
+    val actual = try {
+      hashPin(pin, saltHex).hexToBytes()
     } catch (_: IllegalArgumentException) {
       return false
     }
