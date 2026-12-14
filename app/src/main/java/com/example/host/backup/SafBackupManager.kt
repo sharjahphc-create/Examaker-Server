@@ -148,6 +148,27 @@ object SafBackupManager {
     backupService: ExamBackupService,
     roomStore: RoomExamStore,
   ): BackupRestoreResult {
+    val chars = passphrase.toCharArray()
+    return try {
+      restoreFromStream(
+        inputStream = inputStream,
+        passphrase = chars,
+        sourceLabel = sourceLabel,
+        backupService = backupService,
+        roomStore = roomStore,
+      )
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun restoreFromStream(
+    inputStream: InputStream,
+    passphrase: CharArray,
+    sourceLabel: String,
+    backupService: ExamBackupService,
+    roomStore: RoomExamStore,
+  ): BackupRestoreResult {
     return try {
       val bytes = readBoundedBytes(inputStream, BackupCodec.MAX_BACKUP_BYTES)
       val result = backupService.restoreEncryptedBackup(bytes, passphrase)
@@ -181,6 +202,29 @@ object SafBackupManager {
     roomStore: RoomExamStore,
     reason: String = "MANUAL_EXPORT",
   ): BackupExportResult {
+    val chars = passphrase.toCharArray()
+    return try {
+      exportEncryptedBackupToUri(
+        context = context,
+        targetUri = targetUri,
+        passphrase = chars,
+        backupService = backupService,
+        roomStore = roomStore,
+        reason = reason,
+      )
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun exportEncryptedBackupToUri(
+    context: Context,
+    targetUri: Uri,
+    passphrase: CharArray,
+    backupService: ExamBackupService,
+    roomStore: RoomExamStore,
+    reason: String = "MANUAL_EXPORT",
+  ): BackupExportResult {
     val label = targetUri.lastPathSegment?.takeLast(48) ?: "SAF file"
     return try {
       // Encrypt and verify audit integrity BEFORE opening/truncating the destination URI.
@@ -206,6 +250,29 @@ object SafBackupManager {
     context: Context,
     treeUri: Uri,
     passphrase: String,
+    reason: String,
+    backupService: ExamBackupService,
+    roomStore: RoomExamStore,
+  ): BackupExportResult {
+    val chars = passphrase.toCharArray()
+    return try {
+      writeAutomaticBackupToTree(
+        context = context,
+        treeUri = treeUri,
+        passphrase = chars,
+        reason = reason,
+        backupService = backupService,
+        roomStore = roomStore,
+      )
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun writeAutomaticBackupToTree(
+    context: Context,
+    treeUri: Uri,
+    passphrase: CharArray,
     reason: String,
     backupService: ExamBackupService,
     roomStore: RoomExamStore,
@@ -253,6 +320,27 @@ object SafBackupManager {
     context: Context,
     sourceUri: Uri,
     passphrase: String,
+    backupService: ExamBackupService,
+    roomStore: RoomExamStore,
+  ): BackupRestoreResult {
+    val chars = passphrase.toCharArray()
+    return try {
+      restoreEncryptedBackupFromUri(
+        context = context,
+        sourceUri = sourceUri,
+        passphrase = chars,
+        backupService = backupService,
+        roomStore = roomStore,
+      )
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun restoreEncryptedBackupFromUri(
+    context: Context,
+    sourceUri: Uri,
+    passphrase: CharArray,
     backupService: ExamBackupService,
     roomStore: RoomExamStore,
   ): BackupRestoreResult {

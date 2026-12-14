@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Defense-in-depth for API 24–27 and release builds: disallow cleartext HTTP traffic. -->
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

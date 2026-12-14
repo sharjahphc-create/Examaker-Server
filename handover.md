@@ -1,7 +1,7 @@
 # ExamMaker Android Server Host — System Architecture & Handover Documentation
 
-**Last updated:** Phase 1 Reliability Hardening — Workstream P1.6 (Backup and Restore Reliability)  
-**Status:** Phase 1 Complete (P1.1–P1.6 Implemented and Verified — 195/195 tests passing across `:engine`, `:loadtest`, and `:app`)  
+**Last updated:** Phase 2 Security Hardening — Workstream P2.6 (Data Protection, Audit & Backup Security)  
+**Status:** Phase 1 Complete (P1.1–P1.6); Phase 2 P2.1–P2.6 Complete & Verified (**246/246** tests passing across `:engine`, `:loadtest`, and `:app` + `:app:minifyReleaseWithR8` verified; P2.7 pending approval)  
 **Target Environment:** Android API 24+ (Min SDK 24, Target SDK 35), Kotlin 2.1+, Jetpack Compose (Material 3), Gradle 8.13+
 
 ---
@@ -197,31 +197,42 @@ The entire project test suite executes cleanly and is verified:
 | `:engine` | `TeacherFeaturesTest` | 11 | **PASSED** |
 | `:engine` | `CertificationSuiteTest` | 8 | **PASSED** |
 | `:engine` | `HostReadinessEvaluatorTest` | 7 | **PASSED** |
+| `:engine` | `SecurityP21AuthEngineTest` (P2.1) | 7 | **PASSED** |
+| `:engine` | `SecurityP22CryptoEngineTest` (P2.2) | 5 | **PASSED** |
 | `:engine` | `Tier1FeaturesTest` | 5 | **PASSED** |
+| `:engine` | `SecurityP24ApiIntegrityEngineTest` (P2.4) | 4 | **PASSED** |
 | `:engine` | `DashboardGridEngineTest` | 4 | **PASSED** |
+| `:engine` | `SecurityP23TlsEngineTest` (P2.3) | 3 | **PASSED** |
 | `:engine` | `BackupCodecTest` | 3 | **PASSED** |
 | `:engine` | `TlsAndQrTest` | 3 | **PASSED** |
 | `:engine` | `ContractTestVectorsTest` | 3 | **PASSED** |
-| **:engine Subtotal** | **9 test classes** | **69** | **ALL PASSED** |
+| `:engine` | `SecurityP26DataAuditEngineTest` (NEW for P2.6) | 2 | **PASSED** |
+| **:engine Subtotal** | **14 test classes** | **90** | **ALL PASSED** |
 | `:loadtest` | `LoadTestRunnerTest` | 1 | **PASSED** |
 | **:loadtest Subtotal** | **1 test class** | **1** | **ALL PASSED** |
 | `:app` | `AuditLogIntegrityTest` (P1.5) | 16 | **PASSED** |
-| `:app` | `BackupAndRestoreReliabilityTest` (NEW for P1.6) | 14 | **PASSED** |
+| `:app` | `BackupAndRestoreReliabilityTest` (P1.6) | 14 | **PASSED** |
 | `:app` | `CrashRecoveryContinuityTest` (P1.4) | 13 | **PASSED** |
 | `:app` | `IdempotencyAndDuplicateProtectionTest` (P1.3) | 12 | **PASSED** |
 | `:app` | `AnswerSubmissionPersistenceReliabilityTest` (P1.2) | 11 | **PASSED** |
 | `:app` | `DatabaseMigrationSafetyTest` (P1.1) | 11 | **PASSED** |
 | `:app` | `ExamMakerKtorRoutesTest` | 9 | **PASSED** |
+| `:app` | `SecurityP21AuthHostTest` (P2.1) | 8 | **PASSED** |
 | `:app` | `DashboardGridHostTest` | 8 | **PASSED** |
 | `:app` | `RoomPersistenceAndBackupTest` | 8 | **PASSED** |
 | `:app` | `Tier1HostTest` | 6 | **PASSED** |
+| `:app` | `SecurityP25PlatformHostTest` (P2.5) | 5 | **PASSED** |
+| `:app` | `SecurityP23TlsNetworkHostTest` (P2.3) | 5 | **PASSED** |
+| `:app` | `SecurityP22CryptoHostTest` (P2.2) | 5 | **PASSED** |
 | `:app` | `ExampleRobolectricTest` | 5 | **PASSED** |
+| `:app` | `SecurityP26DataAuditHostTest` (NEW for P2.6) | 4 | **PASSED** |
 | `:app` | `PowerAndReadinessTest` | 4 | **PASSED** |
 | `:app` | `TeacherUiTest` | 4 | **PASSED** |
+| `:app` | `SecurityP24ApiIntegrityHostTest` (P2.4) | 3 | **PASSED** |
 | `:app` | `DeviceCertificationTest` | 3 | **PASSED** |
 | `:app` | `ExampleUnitTest` | 1 | **PASSED** |
-| **:app Subtotal** | **15 test classes** | **125** | **ALL PASSED** |
-| **TOTAL** | **25 test classes** | **195** | **195 / 195 PASSED (0 failures, 0 skipped)** |
+| **:app Subtotal** | **21 test classes** | **155** | **ALL PASSED** |
+| **TOTAL** | **36 test classes** | **246** | **246 / 246 PASSED (0 failures, 0 skipped)** |
 
 ### P1.6 Test Suite Breakdown (`BackupAndRestoreReliabilityTest`):
 1. `full-fidelity v2 export and clean-install restore preserves all tables, receipts, messages, help requests, and assets`
@@ -252,11 +263,21 @@ The entire project test suite executes cleanly and is verified:
 
 ---
 
-## 11. Phase 1 Reliability Roadmap (All Workstreams Complete)
+## 11. Phase 1 & Phase 2 Hardening Roadmap
 
+### Phase 1 Reliability Hardening (All Workstreams Complete)
 - **P1.1 Database Migration Safety:** COMPLETE and VERIFIED.
 - **P1.2 Answer Submission and Persistence Reliability:** COMPLETE and VERIFIED.
 - **P1.3 Idempotency and Duplicate Submission Protection:** COMPLETE and VERIFIED.
 - **P1.4 Crash Recovery and Examination Continuity:** COMPLETE and VERIFIED.
 - **P1.5 Audit Log Integrity:** COMPLETE and VERIFIED.
 - **P1.6 Backup and Restore Reliability:** COMPLETE and VERIFIED.
+
+### Phase 2 Security Audit & Hardening (See `SECURITY_AUDIT.md`)
+- **P2.1 Authentication & Authorization (`SEC-P2.1-01` .. `SEC-P2.1-09`):** COMPLETE and VERIFIED (15 regression tests across `:engine` and `:app`).
+- **P2.2 Password & Key Cryptography (`SEC-P2.2-01` .. `SEC-P2.2-03`):** COMPLETE and VERIFIED (10 regression tests across `:engine` and `:app`).
+- **P2.3 TLS, Certificates & Network Security (`SEC-P2.3-01` .. `SEC-P2.3-05`):** COMPLETE and VERIFIED (8 regression tests across `:engine` and `:app`).
+- **P2.4 API Authorization & Examination Integrity (`SEC-P2.4-01` .. `SEC-P2.4-03`):** COMPLETE and VERIFIED (7 regression tests across `:engine` and `:app`).
+- **P2.5 Android Platform & Local Device Security (`SEC-P2.5-01` .. `SEC-P2.5-05`):** COMPLETE and VERIFIED (5 regression tests in `SecurityP25PlatformHostTest` + `:app:minifyReleaseWithR8` verified).
+- **P2.6 Data Protection, Audit & Backup Security (`SEC-P2.6-01` .. `SEC-P2.6-04`):** COMPLETE and VERIFIED (6 new regression tests across `:engine` and `:app`; 246/246 total tests passing).
+- **P2.7 Dependency & Build Security:** PENDING approval.

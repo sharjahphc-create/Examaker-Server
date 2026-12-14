@@ -20,6 +20,9 @@ import io.ktor.server.engine.EngineSSLConnectorBuilder
 import io.ktor.server.engine.applicationEnvironment
 import io.ktor.server.netty.Netty
 import io.ktor.server.netty.NettyApplicationEngine
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.UnknownHostException
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -43,10 +46,13 @@ enum class TransportMode {
  * `ClosedWatchServiceException` on Android ART. Constructing [NettyApplicationEngine] directly
  * avoids `WatchService` completely.
  *
- * Security guards:
+ * Security guards (`SEC-P2.3-04`, `SEC-P2.3-05`):
  * - [TransportMode.HTTPS_TLS] (default, port 8443) enforces TLSv1.2 and TLSv1.3 using [tlsCertificateProvider].
  * - [TransportMode.DEBUG_HTTP_TEST_ONLY] is strictly forbidden in release builds and never used by
  *   the foreground service.
+ * - Release builds reject wildcard (`0.0.0.0`, `::`, `::0`), multicast, loopback, and public/routable
+ *   bind addresses, restricting binding strictly to private LAN/hotspot or link-local interfaces.
+ * - Netty read/write timeouts, header/request-line bounds, and concurrency limits mitigate slowloris.
  */
 class ExamHttpServer(
   private val examEngine: ExamEngine,
@@ -80,11 +86,7 @@ class ExamHttpServer(
         "Plain HTTP server is disabled in release builds. HTTPS TLS is required.",
       )
     }
-    if (host == "0.0.0.0" && !isDebugBuild) {
-      throw IllegalStateException(
-        "Wildcard 0.0.0.0 bind is prohibited outside debug builds.",
-      )
-    }
+    validateBindAddress(host = host, isDebugBuild = isDebugBuild)
     if (engineInstance != null) return
 
     ensurePureJavaNettyTransport()
@@ -103,6 +105,12 @@ class ExamHttpServer(
     val config = Netty.configuration {
       // HTTP/1.1 + WebSockets over TLS works cleanly on all Android API levels without ALPN agents.
       enableHttp2 = false
+      tcpKeepAlive = true
+      requestReadTimeoutSeconds = REQUEST_READ_TIMEOUT_SECONDS
+      responseWriteTimeoutSeconds = RESPONSE_WRITE_TIMEOUT_SECONDS
+      maxInitialLineLength = MAX_INITIAL_LINE_LENGTH
+      maxHeaderSize = MAX_HEADER_SIZE
+      runningLimit = MAX_CONCURRENT_REQUESTS_PER_CHANNEL
       if (loadedTls != null) {
         val sslConnector = EngineSSLConnectorBuilder(
           keyStore = loadedTls.keyStore,
@@ -112,7 +120,7 @@ class ExamHttpServer(
         ).apply {
           this.host = host
           this.port = port
-          this.enabledProtocols = listOf("TLSv1.2", "TLSv1.3")
+          this.enabledProtocols = ALLOWED_TLS_PROTOCOLS
         }
         connectors.add(sslConnector)
       } else {
@@ -242,9 +250,61 @@ class ExamHttpServer(
     const val TAG = "ExamHostHttp"
     const val DEFAULT_HTTPS_PORT = 8443
     const val DEFAULT_DEBUG_HTTP_PORT = 8080
+    const val REQUEST_READ_TIMEOUT_SECONDS = 15
+    const val RESPONSE_WRITE_TIMEOUT_SECONDS = 30
+    const val MAX_INITIAL_LINE_LENGTH = 4096
+    const val MAX_HEADER_SIZE = 8192
+    const val MAX_CONCURRENT_REQUESTS_PER_CHANNEL = 64
+    val ALLOWED_TLS_PROTOCOLS: List<String> = listOf("TLSv1.2", "TLSv1.3")
 
     init {
       ensurePureJavaNettyTransport()
+    }
+
+    /**
+     * Validates that [host] is an allowed bind address (`SEC-P2.3-04`).
+     *
+     * In release builds (`isDebugBuild = false`), binds are strictly restricted to private LAN/hotspot
+     * (`10/8`, `172.16/12`, `192.168/16`, IPv6 ULA `fc00::/7`), link-local (`169.254/16`, `fe80::/10`),
+     * or loopback (`127.0.0.1`, `::1`) interfaces — rejecting IPv4/IPv6 wildcards (`0.0.0.0`, `::`,
+     * `0:0:0:0:0:0:0:0`), multicast, and public/routable cellular addresses.
+     */
+    fun validateBindAddress(host: String, isDebugBuild: Boolean) {
+      val trimmed = host.trim()
+      if (trimmed.isEmpty()) {
+        throw IllegalArgumentException("Bind address must not be blank.")
+      }
+      val address = try {
+        InetAddress.getByName(trimmed)
+      } catch (e: UnknownHostException) {
+        throw IllegalArgumentException("Invalid bind address '$trimmed'.", e)
+      }
+
+      if (address.isMulticastAddress) {
+        throw IllegalStateException("Multicast bind address ($trimmed) is prohibited.")
+      }
+      if (!isDebugBuild) {
+        if (address.isAnyLocalAddress) {
+          throw IllegalStateException(
+            "Wildcard bind address ($trimmed) is prohibited outside debug builds.",
+          )
+        }
+        val isLocalOrPrivate = address.isSiteLocalAddress ||
+          address.isLinkLocalAddress ||
+          address.isLoopbackAddress ||
+          isIpv6UniqueLocal(address)
+        if (!isLocalOrPrivate) {
+          throw IllegalStateException(
+            "Public/routable bind address ($trimmed) is prohibited outside debug builds.",
+          )
+        }
+      }
+    }
+
+    private fun isIpv6UniqueLocal(address: InetAddress): Boolean {
+      if (address !is Inet6Address) return false
+      val bytes = address.address
+      return bytes.size == 16 && (bytes[0].toInt() and 0xFE) == 0xFC
     }
 
     fun ensurePureJavaNettyTransport() {

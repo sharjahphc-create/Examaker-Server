@@ -261,7 +261,14 @@ data class AdminPasswordRecord(
   val failedAttempts: Int = 0,
   val lockoutUntilMs: Long? = null,
   val updatedAtMs: Long,
-)
+  val kdfAlgorithm: String = DEFAULT_KDF_ALGORITHM,
+  val kdfIterations: Int = LEGACY_KDF_ITERATIONS,
+) {
+  companion object {
+    const val DEFAULT_KDF_ALGORITHM = "PBKDF2-HMAC-SHA256"
+    const val LEGACY_KDF_ITERATIONS = 20_000
+  }
+}
 
 data class AdminLoginResult(
   val adminToken: String,

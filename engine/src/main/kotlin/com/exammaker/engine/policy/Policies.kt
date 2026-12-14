@@ -51,18 +51,33 @@ data class RateLimitDecision(
 )
 
 /**
- * Fixed-window / sliding-bucket rate limiter per key (e.g. client IP or studentId).
+ * Sliding-window rate limiter per key (e.g. client IP, sessionId, or studentId) with bounded
+ * bucket capacity and periodic stale-key eviction to prevent heap exhaustion under key-churn
+ * floods (`SEC-P2.1-03`).
  */
 class SlidingWindowRateLimiter(
   private val maxRequests: Int,
   private val windowMs: Long,
+  private val maxKeys: Int = DEFAULT_MAX_KEYS,
 ) {
+  init {
+    require(maxRequests > 0) { "maxRequests must be > 0" }
+    require(windowMs > 0L) { "windowMs must be > 0" }
+    require(maxKeys > 0) { "maxKeys must be > 0" }
+  }
+
   private val buckets = ConcurrentHashMap<String, ArrayDeque<Long>>()
+  private val opCounter = java.util.concurrent.atomic.AtomicInteger(0)
 
   fun checkAllowed(key: String, nowMs: Long): RateLimitDecision {
-    val queue = buckets.computeIfAbsent(key) { ArrayDeque() }
+    maybeEvict(nowMs)
+    val queue = buckets[key] ?: return RateLimitDecision(allowed = true)
     synchronized(queue) {
       pruneExpired(queue, nowMs)
+      if (queue.isEmpty()) {
+        buckets.remove(key, queue)
+        return RateLimitDecision(allowed = true)
+      }
       if (queue.size >= maxRequests) {
         val oldest = queue.first()
         val retryAfter = ((oldest + windowMs) - nowMs).coerceAtLeast(1L)
@@ -73,6 +88,7 @@ class SlidingWindowRateLimiter(
   }
 
   fun record(key: String, nowMs: Long) {
+    maybeEvict(nowMs, forceIfAtCapacity = !buckets.containsKey(key))
     val queue = buckets.computeIfAbsent(key) { ArrayDeque() }
     synchronized(queue) {
       pruneExpired(queue, nowMs)
@@ -81,6 +97,7 @@ class SlidingWindowRateLimiter(
   }
 
   fun checkAndConsume(key: String, nowMs: Long): RateLimitDecision {
+    maybeEvict(nowMs, forceIfAtCapacity = !buckets.containsKey(key))
     val queue = buckets.computeIfAbsent(key) { ArrayDeque() }
     synchronized(queue) {
       pruneExpired(queue, nowMs)
@@ -91,6 +108,45 @@ class SlidingWindowRateLimiter(
       }
       queue.addLast(nowMs)
       return RateLimitDecision(allowed = true)
+    }
+  }
+
+  fun trackedKeyCount(): Int = buckets.size
+
+  private fun maybeEvict(nowMs: Long, forceIfAtCapacity: Boolean = false) {
+    val periodic = (opCounter.incrementAndGet() and (EVICTION_SWEEP_INTERVAL - 1)) == 0
+    val overCapacity = forceIfAtCapacity && buckets.size >= maxKeys
+    if (!periodic && !overCapacity) return
+
+    // Phase 1: remove expired/empty buckets
+    val iterator = buckets.entries.iterator()
+    while (iterator.hasNext()) {
+      val (k, q) = iterator.next()
+      synchronized(q) {
+        pruneExpired(q, nowMs)
+        if (q.isEmpty()) {
+          buckets.remove(k, q)
+        }
+      }
+    }
+
+    // Phase 2: if still at/above maxKeys, evict oldest-activity entries to maintain strict cap
+    if (buckets.size >= maxKeys) {
+      val targetSize = (maxKeys * 3 / 4).coerceAtLeast(1)
+      val toEvict = (buckets.size - targetSize).coerceAtLeast(1)
+      val candidates = ArrayList<Pair<String, Long>>(buckets.size)
+      for ((k, q) in buckets.entries) {
+        val lastTs = synchronized(q) { q.lastOrNull() ?: Long.MIN_VALUE }
+        candidates.add(k to lastTs)
+      }
+      candidates.sortBy { it.second }
+      var evicted = 0
+      for ((k, _) in candidates) {
+        if (evicted >= toEvict) break
+        if (buckets.remove(k) != null) {
+          evicted++
+        }
+      }
     }
   }
 
@@ -103,6 +159,11 @@ class SlidingWindowRateLimiter(
 
   fun clear() {
     buckets.clear()
+  }
+
+  companion object {
+    const val DEFAULT_MAX_KEYS = 4_096
+    private const val EVICTION_SWEEP_INTERVAL = 128 // power of two
   }
 }
 
@@ -124,6 +185,15 @@ data class EngineSecurityConfig(
   val answersMaxPerSessionPerMinute: Int = 240,
   val wsConnectMaxPerClientPerMinute: Int = 60,
   val adminLoginMaxPerClientPerMinute: Int = 15,
+  val lifecycleEventsMaxPerSessionPerMinute: Int = 30,
+  val heartbeatMaxPerSessionPerMinute: Int = 30,
+  val examFetchMaxPerSessionPerMinute: Int = 30,
+  val assetFetchMaxPerSessionPerMinute: Int = 60,
+  val submissionMaxPerSessionPerMinute: Int = 20,
+  val messagesFetchMaxPerSessionPerMinute: Int = 60,
+  val sessionMutationMaxPerSessionPerMinute: Int = 30,
+  val adminPasswordChangeMaxPerAdminPerMinute: Int = 10,
+  val teacherHeavyReadMaxPerAdminPerMinute: Int = 60,
 )
 
 /**
@@ -134,6 +204,12 @@ data class EngineSecurityConfig(
 interface TlsCertificateProvider {
   fun spkiFingerprintHex(): String
   fun loadOrCreateKeyStore(allowCreate: Boolean = true): LoadedTlsKeyStore
+  fun inspectCertificateHealth(
+    bindIp: String? = null,
+    warningWindowDays: Int = com.exammaker.engine.crypto.TlsServerMaterial.DEFAULT_EXPIRY_WARNING_DAYS,
+  ): com.exammaker.engine.crypto.TlsCertificateHealth? = null
+  fun rotateCertificate(): LoadedTlsKeyStore =
+    throw UnsupportedOperationException("Certificate rotation is not supported by this provider.")
 }
 
 /**

@@ -28,12 +28,45 @@ data class LoadedTlsKeyStore(
   val certificate: X509Certificate,
 )
 
+data class TlsCertificateHealth(
+  val notBeforeMs: Long,
+  val notAfterMs: Long,
+  val isNotYetValid: Boolean,
+  val isExpired: Boolean,
+  val isExpiringSoon: Boolean,
+  val daysRemaining: Long,
+  val sanIpAddresses: List<String>,
+  val matchesBindIp: Boolean,
+)
+
 class TlsServerMaterial(
   val privateKeyPkcs8: ByteArray,
   val certificateDer: ByteArray,
   val certificate: X509Certificate,
   val spkiFingerprintHex: String,
 ) {
+  fun inspectHealth(
+    nowMs: Long = System.currentTimeMillis(),
+    bindIp: String? = null,
+    warningWindowDays: Int = DEFAULT_EXPIRY_WARNING_DAYS,
+  ): TlsCertificateHealth = inspectCertificateHealth(
+    certificate = certificate,
+    nowMs = nowMs,
+    bindIp = bindIp,
+    warningWindowDays = warningWindowDays,
+  )
+
+  fun requireValidAt(nowMs: Long = System.currentTimeMillis()) {
+    try {
+      certificate.checkValidity(Date(nowMs))
+    } catch (e: Exception) {
+      throw TlsException(
+        "TLS certificate is not valid at timestamp $nowMs (valid ${certificate.notBefore}..${certificate.notAfter}).",
+        e,
+      )
+    }
+  }
+
   fun buildPkcs12KeyStore(alias: String = DEFAULT_KEY_ALIAS, password: CharArray): LoadedTlsKeyStore {
     val privateKey = try {
       KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(privateKeyPkcs8))
@@ -55,6 +88,10 @@ class TlsServerMaterial(
 
   companion object {
     const val DEFAULT_KEY_ALIAS = "exammaker_tls_server_v1"
+    const val DEFAULT_EXPIRY_WARNING_DAYS = 14
+    private const val SAN_TYPE_DNS = 2
+    private const val SAN_TYPE_IP = 7
+    private const val MILLIS_PER_DAY = 86_400_000L
 
     fun fromEncoded(privateKeyPkcs8: ByteArray, certificateDer: ByteArray): TlsServerMaterial {
       val cert = try {
@@ -80,6 +117,57 @@ class TlsServerMaterial(
 
     fun computeSpkiFingerprintHex(certificate: X509Certificate): String =
       Sha256.hashHex(certificate.publicKey.encoded)
+
+    fun extractSanIpAddresses(certificate: X509Certificate): List<String> {
+      val sans = runCatching { certificate.subjectAlternativeNames }.getOrNull() ?: return emptyList()
+      return sans.mapNotNull { entry ->
+        if (entry.size >= 2 && (entry[0] as? Int) == SAN_TYPE_IP) {
+          (entry[1] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+          null
+        }
+      }.distinct()
+    }
+
+    fun extractSanDnsNames(certificate: X509Certificate): List<String> {
+      val sans = runCatching { certificate.subjectAlternativeNames }.getOrNull() ?: return emptyList()
+      return sans.mapNotNull { entry ->
+        if (entry.size >= 2 && (entry[0] as? Int) == SAN_TYPE_DNS) {
+          (entry[1] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+          null
+        }
+      }.distinct()
+    }
+
+    fun inspectCertificateHealth(
+      certificate: X509Certificate,
+      nowMs: Long = System.currentTimeMillis(),
+      bindIp: String? = null,
+      warningWindowDays: Int = DEFAULT_EXPIRY_WARNING_DAYS,
+    ): TlsCertificateHealth {
+      val notBeforeMs = certificate.notBefore.time
+      val notAfterMs = certificate.notAfter.time
+      val isNotYetValid = nowMs < notBeforeMs
+      val isExpired = nowMs > notAfterMs
+      val remainingMs = notAfterMs - nowMs
+      val daysRemaining = if (remainingMs <= 0L) 0L else remainingMs / MILLIS_PER_DAY
+      val warningThresholdMs = warningWindowDays.coerceAtLeast(1) * MILLIS_PER_DAY
+      val isExpiringSoon = !isExpired && !isNotYetValid && remainingMs <= warningThresholdMs
+      val sanIps = extractSanIpAddresses(certificate)
+      val normalizedBind = bindIp?.trim()?.takeIf { it.isNotEmpty() }
+      val matchesBindIp = normalizedBind == null || sanIps.contains(normalizedBind)
+      return TlsCertificateHealth(
+        notBeforeMs = notBeforeMs,
+        notAfterMs = notAfterMs,
+        isNotYetValid = isNotYetValid,
+        isExpired = isExpired,
+        isExpiringSoon = isExpiringSoon,
+        daysRemaining = daysRemaining,
+        sanIpAddresses = sanIps,
+        matchesBindIp = matchesBindIp,
+      )
+    }
   }
 }
 
@@ -294,15 +382,41 @@ object SelfSignedX509Generator {
 
 class InMemoryTlsCertificateProvider(
   private var material: TlsServerMaterial? = null,
+  private val sanIpProvider: () -> List<String> = { listOf("127.0.0.1") },
+  private val clockMsProvider: () -> Long = { System.currentTimeMillis() },
 ) : com.exammaker.engine.policy.TlsCertificateProvider {
   @Synchronized
   override fun spkiFingerprintHex(): String =
     (material ?: loadOrCreateMaterial(allowCreate = true)).spkiFingerprintHex
 
   @Synchronized
+  override fun inspectCertificateHealth(
+    bindIp: String?,
+    warningWindowDays: Int,
+  ): TlsCertificateHealth? = material?.inspectHealth(
+    nowMs = clockMsProvider(),
+    bindIp = bindIp,
+    warningWindowDays = warningWindowDays,
+  )
+
+  @Synchronized
   override fun loadOrCreateKeyStore(allowCreate: Boolean): LoadedTlsKeyStore {
     val mat = loadOrCreateMaterial(allowCreate)
+    mat.requireValidAt(clockMsProvider())
     return mat.buildPkcs12KeyStore(
+      alias = TlsServerMaterial.DEFAULT_KEY_ALIAS,
+      password = charArrayOf(),
+    )
+  }
+
+  @Synchronized
+  override fun rotateCertificate(): LoadedTlsKeyStore {
+    val fresh = SelfSignedX509Generator.generateEcP256ServerCert(
+      sanIpAddresses = sanIpProvider(),
+      nowMs = clockMsProvider(),
+    )
+    material = fresh
+    return fresh.buildPkcs12KeyStore(
       alias = TlsServerMaterial.DEFAULT_KEY_ALIAS,
       password = charArrayOf(),
     )
@@ -313,6 +427,9 @@ class InMemoryTlsCertificateProvider(
     if (!allowCreate) {
       throw TlsException("TLS certificate material is missing and creation is disabled.")
     }
-    return SelfSignedX509Generator.generateEcP256ServerCert().also { material = it }
+    return SelfSignedX509Generator.generateEcP256ServerCert(
+      sanIpAddresses = sanIpProvider(),
+      nowMs = clockMsProvider(),
+    ).also { material = it }
   }
 }

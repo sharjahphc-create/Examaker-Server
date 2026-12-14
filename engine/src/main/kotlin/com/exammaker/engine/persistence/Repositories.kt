@@ -87,6 +87,7 @@ interface AdminCredentialRepository {
   fun findAdminByTokenHash(tokenHashHex: String): AdminTokenRecord?
   fun saveAdminToken(tokenRecord: AdminTokenRecord)
   fun revokeAdminToken(tokenHashHex: String)
+  fun revokeAllAdminTokens(exceptTokenHashHex: String? = null)
   fun getAdminPasswordRecord(): AdminPasswordRecord?
   fun saveAdminPasswordRecord(record: AdminPasswordRecord)
 }
@@ -133,6 +134,18 @@ interface BackupSnapshotPort {
 object AuditChainHasher {
   val GENESIS_HASH_HEX: String = "0".repeat(64)
   private val HEX_64_REGEX = Regex("^[0-9a-f]{64}$")
+  private val FIELD_DELIMITER_CONTROL_REGEX = Regex("[\r\n\u0000]+")
+
+  /**
+   * Normalizes line breaks and NUL bytes inside audit fields to a single space so newly
+   * appended entries cannot introduce delimiter-boundary ambiguity against `\n`-joined hashes
+   * (SEC-P2.6-02), while remaining 100% backward compatible with existing verified chains.
+   */
+  fun sanitizeField(raw: String): String =
+    FIELD_DELIMITER_CONTROL_REGEX.replace(raw, " ")
+
+  fun sanitizeNullableField(raw: String?): String? =
+    raw?.let { sanitizeField(it) }
 
   fun validateAppendInputs(
     timestampMs: Long,
@@ -140,8 +153,8 @@ object AuditChainHasher {
     actorType: String,
   ) {
     require(timestampMs >= 0L) { "Audit entry timestampMs must be non-negative (was $timestampMs)." }
-    require(eventType.isNotBlank()) { "Audit entry eventType must not be blank." }
-    require(actorType.isNotBlank()) { "Audit entry actorType must not be blank." }
+    require(sanitizeField(eventType).isNotBlank()) { "Audit entry eventType must not be blank." }
+    require(sanitizeField(actorType).isNotBlank()) { "Audit entry actorType must not be blank." }
   }
 
   fun computeEntryHash(

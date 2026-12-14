@@ -177,6 +177,15 @@ interface ExamHostDao {
   @Query("UPDATE admin_tokens SET revoked = 1 WHERE tokenHashHex = :tokenHashHex")
   fun revokeAdminToken(tokenHashHex: String)
 
+  @Query(
+    """
+    UPDATE admin_tokens
+    SET revoked = 1
+    WHERE (:exceptTokenHashHex IS NULL OR tokenHashHex != :exceptTokenHashHex)
+    """,
+  )
+  fun revokeAllAdminTokens(exceptTokenHashHex: String?)
+
   // --- Host Metadata & Backup History ---
 
   @Query("SELECT * FROM host_meta WHERE singletonId = 1 LIMIT 1")

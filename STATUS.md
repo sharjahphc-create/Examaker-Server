@@ -1,6 +1,6 @@
 # ExamMaker Android Server Host — STATUS
 
-**Last updated:** Phase 1: Reliability Hardening — Workstream P1.6: Backup and Restore Reliability (Phase 1 Complete: P1.1–P1.6)  
+**Last updated:** Phase 2: Security Hardening — Workstreams P2.1–P2.6 Complete & Verified (246/246 tests passing + `:app:minifyReleaseWithR8` verified)  
 **Branch / Git:** No `.git` directory inside this AI Studio container (see `QUESTIONS.md` #1).  
 **CI workflow:** `/.github/workflows/build.yml` — **awaiting a green GitHub run** (validates both `/api/openapi.yaml` and `/api/teacher-openapi.yaml` and runs `:engine:test`, `:loadtest:test`, `:app:testDebugUnitTest`, and `:app:assembleDebug`).  
 **API contracts:**
@@ -261,10 +261,28 @@
 
 | Check / Command | Result | Exact Observed Scope |
 |---|---|---|
-| `./gradlew :app:testDebugUnitTest --tests "com.example.host.BackupAndRestoreReliabilityTest" --rerun-tasks --console=plain` | **PASSED** (14/14 tests, 0 failures, 0 skipped) | Full-fidelity v2 round-trip, v1 backward compatibility, unsupported schema rejection, secret scrubbing & post-restore scrubbed-salt login rejection, corrupt/truncated/tampered/wrong-passphrase rejection, pre-write referential integrity checks, `ACTIVE` exam lockout, atomic file export & failure preservation, mid-stream `IOException` handling, restore transaction rollback, unique salt/IV per export, identical grading/CSV post-restore, `PAUSED` exam continuation, and `HostController` lock/recovery gating. |
-| `./gradlew :engine:test :loadtest:test :app:testDebugUnitTest :app:assembleDebug --max-workers=2 --console=plain` | **PASSED** (`53s`, 56/56 tasks) | `:engine:test`: **69/69 passed** across 9 test classes.<br>`:loadtest:test`: **1/1 passed** (`LoadTestRunnerTest`).<br>`:app:testDebugUnitTest`: **125/125 passed** across 15 test classes (including 14 in `BackupAndRestoreReliabilityTest`, 16 in `AuditLogIntegrityTest`, 13 in `CrashRecoveryContinuityTest`, 12 in `IdempotencyAndDuplicateProtectionTest`, 11 in `AnswerSubmissionPersistenceReliabilityTest`, and 11 in `DatabaseMigrationSafetyTest`).<br>**Total: 195/195 passed across 25 test classes (0 failures, 0 skipped)**.<br>`:app:assembleDebug`: debug APK built cleanly. |
+| `./gradlew :app:minifyReleaseWithR8 --console=plain` | **PASSED** (exit 0) | Release R8 minification, resource shrinking, and ProGuard keep rules (`kotlinx.serialization`, Ktor/Netty reflection, Room, BouncyCastle, `Log` stripping) verified (P2.5). |
+| `./gradlew :engine:test :loadtest:test --console=plain` | **PASSED** (91/91 tests, 0 failures, 0 skipped) | `:engine:test`: **90/90 passed** across 14 test classes (including 2 new tests in `SecurityP26DataAuditEngineTest`, 4 in `SecurityP24ApiIntegrityEngineTest`, 3 in `SecurityP23TlsEngineTest`, 5 in `SecurityP22CryptoEngineTest`, and 7 in `SecurityP21AuthEngineTest`).<br>`:loadtest:test`: **1/1 passed** (`LoadTestRunnerTest`). |
+| `./gradlew :app:testDebugUnitTest --console=plain` | **PASSED** (155/155 tests, 0 failures, 0 skipped) | `:app:testDebugUnitTest`: **155/155 passed** across 21 test classes (including 4 new tests in `SecurityP26DataAuditHostTest`, 5 in `SecurityP25PlatformHostTest`, 3 in `SecurityP24ApiIntegrityHostTest`, 5 in `SecurityP23TlsNetworkHostTest`, 5 in `SecurityP22CryptoHostTest`, 8 in `SecurityP21AuthHostTest`, plus all Phase 1 reliability suites).<br>**Combined Total: 246/246 passed across 36 test classes (0 failures, 0 errors, 0 skipped).** |
 | `compile_applet` | **PASSED** | Full AI Studio Android build succeeded. |
 | `.github/workflows/build.yml` (GitHub Actions) | **Awaiting a green GitHub run** | Workflow prepared; CI is verified only by a green GitHub Actions run reported by the owner. |
+
+---
+
+## Phase 2 Security Audit & Hardening Summary (See `SECURITY_AUDIT.md`)
+
+- **Initial Security Audit:** COMPLETE (`SECURITY_AUDIT.md` — 0 Critical, 8 High, 20 Medium, 5 Low, 4 Informational findings).
+- **P2.1 Authentication & Authorization (`SEC-P2.1-01` .. `SEC-P2.1-09`):** COMPLETE & VERIFIED (`SecurityP21AuthEngineTest`: 7/7 passed; `SecurityP21AuthHostTest`: 8/8 passed).
+- **P2.2 Password & Key Cryptography (`SEC-P2.2-01` .. `SEC-P2.2-03`):** COMPLETE & VERIFIED (`SecurityP22CryptoEngineTest`: 5/5 passed; `SecurityP22CryptoHostTest`: 5/5 passed).
+- **P2.3 TLS, Certificates & Network Security (`SEC-P2.3-01` .. `SEC-P2.3-05`):** COMPLETE & VERIFIED (`SecurityP23TlsEngineTest`: 3/3 passed; `SecurityP23TlsNetworkHostTest`: 5/5 passed).
+- **P2.4 API Authorization & Examination Integrity (`SEC-P2.4-01` .. `SEC-P2.4-03`):** COMPLETE & VERIFIED (`SecurityP24ApiIntegrityEngineTest`: 4/4 passed; `SecurityP24ApiIntegrityHostTest`: 3/3 passed).
+- **P2.5 Android Platform & Local Device Security (`SEC-P2.5-01` .. `SEC-P2.5-05`):** COMPLETE & VERIFIED (`SecurityP25PlatformHostTest`: 5/5 passed; `:app:minifyReleaseWithR8` passed).
+- **P2.6 Data Protection, Audit & Backup Security (`SEC-P2.6-01` .. `SEC-P2.6-04`):** COMPLETE & VERIFIED (`SecurityP26DataAuditEngineTest`: 2/2 passed; `SecurityP26DataAuditHostTest`: 4/4 passed):
+  - Removed `cause.message` from Ktor `StatusPages` unhandled exception logs (`ExamMakerKtorApp.kt`).
+  - Normalized `\r`, `\n`, and `\u0000` in audit fields on append across `InMemoryExamStore` and `RoomExamStore` (`Repositories.kt`, `InMemoryRepositories.kt`, `RoomExamStore.kt`).
+  - Purged cached student review PDFs from `cacheDir/review_pdfs/` immediately on `HostController.lockTeacher()` (`ExamServerService.kt`, `HostViewModel.kt`).
+  - Stored in-memory and pending backup passphrases as `CharArray?` wiped in place with `'\u0000'` across `ExamBackupService`, `SafBackupManager`, `HostController`, `HostViewModel`, and `MainActivity`.
+- **P2.7:** Pending owner approval to proceed.
 
 ---
 

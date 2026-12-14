@@ -17,6 +17,7 @@ import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
 import com.example.host.backup.SafBackupManager
+import com.example.host.crypto.AdminCredentialStorageException
 import com.example.host.crypto.AndroidKeystoreReceiptKeyProvider
 import com.example.host.crypto.AndroidKeystoreTlsCertificateProvider
 import com.example.host.crypto.FileAdminPasswordStore
@@ -47,6 +48,7 @@ import com.exammaker.engine.crypto.LoadedTlsKeyStore
 import com.exammaker.engine.crypto.Pbkdf2HmacSha256PinHasher
 import com.exammaker.engine.crypto.ReceiptKeyException
 import com.exammaker.engine.crypto.ReceiptKeyProvider
+import com.exammaker.engine.crypto.TlsCertificateHealth
 import com.exammaker.engine.crypto.TlsException
 import com.exammaker.engine.crypto.VerificationCode
 import com.exammaker.engine.LiveDispatchEvent
@@ -114,8 +116,13 @@ data class ServerStatusSnapshot(
   val startedAtMs: Long? = null,
   val isDebugBuild: Boolean = BuildConfig.DEBUG,
   val tlsFingerprintHex: String? = null,
+  val tlsCertExpiresAtMs: Long? = null,
+  val tlsCertExpiringSoon: Boolean = false,
+  val tlsCertExpired: Boolean = false,
+  val tlsSanMismatch: Boolean = false,
+  val tlsWarningMessage: String? = null,
   val receiptPublicKeyBase64Url: String? = null,
-  val pairingJoinCode: String = HostController.DEFAULT_PAIRING_JOIN_CODE,
+  val pairingJoinCode: String = HostController.generateDefaultPairingJoinCode(),
   val verificationCode: String? = null,
   val joinQrUri: String? = null,
   val isAdminPasswordConfigured: Boolean = false,
@@ -160,10 +167,16 @@ data class ServerStatusSnapshot(
  * Android Keystore key providers, live WebSocket hub, and reactive host status snapshot.
  */
 object HostController {
-  const val DEFAULT_PAIRING_JOIN_CODE = "EXM843"
   const val AUTO_BACKUP_INTERVAL_MS = 5 * 60_000L
 
-  private val pinHasher = Pbkdf2HmacSha256PinHasher(iterations = 20_000)
+  fun generateDefaultPairingJoinCode(): String = ExamEngine.generateRandomJoinCode()
+
+  private val pinHasher = Pbkdf2HmacSha256PinHasher(
+    iterations = Pbkdf2HmacSha256PinHasher.DEFAULT_STUDENT_PIN_ITERATIONS,
+  )
+  private val adminPasswordHasher = Pbkdf2HmacSha256PinHasher(
+    iterations = Pbkdf2HmacSha256PinHasher.DEFAULT_ADMIN_PASSWORD_ITERATIONS,
+  )
 
   @Volatile
   private var adminPasswordStore: FileAdminPasswordStore? = null
@@ -181,17 +194,33 @@ object HostController {
   private var backupServiceInstance: ExamBackupService? = null
 
   @Volatile
+  private var appContext: Context? = null
+
+  @Volatile
   private var activeAdminToken: String? = null
+
+  private val backupPassphraseLock = Any()
 
   /**
    * Teacher's in-memory backup passphrase for automatic periodic & final SAF backups.
-   * Never persisted to disk or logged. Cleared when teacher locks controls.
+   * Stored as a zeroizable [CharArray] (never persisted to disk or logged) and overwritten
+   * with NUL characters when cleared or when teacher controls are locked (SEC-P2.6-04).
    */
-  @Volatile
-  private var inMemoryAutoBackupPassphrase: String? = null
+  private var inMemoryAutoBackupPassphrase: CharArray? = null
 
   @Volatile
   private var pendingQuestionCsvRawText: String? = null
+
+  private fun wipeAutoBackupPassphrase() {
+    synchronized(backupPassphraseLock) {
+      inMemoryAutoBackupPassphrase?.fill('\u0000')
+      inMemoryAutoBackupPassphrase = null
+    }
+  }
+
+  @androidx.annotation.VisibleForTesting
+  internal fun peekAutoBackupPassphraseBufferForTesting(): CharArray? =
+    synchronized(backupPassphraseLock) { inMemoryAutoBackupPassphrase }
 
   val pdfRenderer: AndroidPdfReviewRenderer = AndroidPdfReviewRenderer()
 
@@ -219,6 +248,19 @@ object HostController {
     override fun loadOrCreateKeyStore(allowCreate: Boolean): LoadedTlsKeyStore {
       val target = delegate ?: throw TlsException("TLS storage context is not initialized yet.")
       return target.loadOrCreateKeyStore(allowCreate = allowCreate)
+    }
+
+    override fun inspectCertificateHealth(
+      bindIp: String?,
+      warningWindowDays: Int,
+    ): TlsCertificateHealth? {
+      val target = delegate ?: return null
+      return target.inspectCertificateHealth(bindIp = bindIp, warningWindowDays = warningWindowDays)
+    }
+
+    override fun rotateCertificate(): LoadedTlsKeyStore {
+      val target = delegate ?: throw TlsException("TLS storage context is not initialized yet.")
+      return target.rotateCertificate()
     }
   }
 
@@ -256,8 +298,9 @@ object HostController {
     roomStore = null
     engineInstance = null
     backupServiceInstance = null
+    appContext = null
     activeAdminToken = null
-    inMemoryAutoBackupPassphrase = null
+    wipeAutoBackupPassphrase()
     pendingQuestionCsvRawText = null
     adminPasswordStore = null
     receiptKeyProviderProxy.delegate = null
@@ -270,6 +313,11 @@ object HostController {
     receiptKeyProviderProxy.delegate = provider
   }
 
+  @androidx.annotation.VisibleForTesting
+  fun setTlsCertificateProviderForTesting(provider: AndroidKeystoreTlsCertificateProvider?) {
+    tlsCertificateProviderProxy.delegate = provider
+  }
+
   /**
    * Initializes app-private SQLite WAL storage, Keystore providers, startup integrity checks,
    * and recovery report. Must be called from a background/IO thread (never Android main thread).
@@ -277,6 +325,7 @@ object HostController {
   @Synchronized
   fun initialize(context: Context) {
     val appCtx = context.applicationContext
+    appContext = appCtx
     if (receiptKeyProviderProxy.delegate == null) {
       receiptKeyProviderProxy.delegate = AndroidKeystoreReceiptKeyProvider(appCtx)
     }
@@ -319,6 +368,7 @@ object HostController {
           },
           teacherMessageRepository = store,
           helpRequestRepository = store,
+          adminPasswordHasher = adminPasswordHasher,
         )
         backupServiceInstance = ExamBackupService(
           txRunner = store,
@@ -361,10 +411,34 @@ object HostController {
       )
     }
 
+    val detectedIp = LocalNetworkMonitor.resolveLocalLanIpv4Address(appCtx)
+    var tlsHealth: TlsCertificateHealth? = null
     val tProvider = tlsCertificateProviderProxy.delegate
     if (tProvider != null && tProvider.hasPersistedCertificate()) {
       try {
-        fp = tProvider.loadOrCreateKeyStore(allowCreate = false).spkiFingerprintHex
+        tlsHealth = tProvider.inspectCertificateHealth(bindIp = detectedIp)
+        if (tlsHealth != null && (tlsHealth.isExpired || tlsHealth.isNotYetValid)) {
+          val canAutoRotate = currentExamStatus != ExamStatus.ACTIVE &&
+            _status.value.state == HostRuntimeState.STOPPED
+          if (canAutoRotate) {
+            val rotated = tProvider.rotateCertificate()
+            fp = rotated.spkiFingerprintHex
+            tlsHealth = tProvider.inspectCertificateHealth(bindIp = detectedIp)
+            store.appendAudit(
+              timestampMs = System.currentTimeMillis(),
+              eventType = "TLS_CERTIFICATE_AUTO_ROTATED",
+              actorType = "SYSTEM",
+              actorId = "host_startup",
+              summary = "Expired TLS certificate auto-rotated before exam start (fp=${fp.take(12)}).",
+            )
+          } else {
+            reportCriticalFailure(
+              "TLS certificate error (fail-closed): persisted TLS certificate is expired while exam is ${currentExamStatus.name}.",
+            )
+          }
+        } else {
+          fp = tProvider.loadOrCreateKeyStore(allowCreate = false).spkiFingerprintHex
+        }
       } catch (e: TlsException) {
         reportCriticalFailure("TLS certificate error (fail-closed): ${e.message}")
       }
@@ -372,22 +446,27 @@ object HostController {
 
     val report = store.runIntegrityAndRecoveryCheck()
     val readiness = HostReadinessProbe.captureAndEvaluate(appCtx)
-    val configured = eng.isAdminPasswordConfigured()
-    val detectedIp = LocalNetworkMonitor.resolveLocalLanIpv4Address(appCtx)
+    var adminStoreCorruptError: String? = null
+    val configured = try {
+      eng.isAdminPasswordConfigured()
+    } catch (e: AdminCredentialStorageException) {
+      adminStoreCorruptError = "Admin credential store error (fail-closed): ${e.message}"
+      true
+    }
     val effectiveCode = store.getExamDefinition()?.joinCode ?: _status.value.pairingJoinCode
     val savedFolderUri = store.getBackupTreeUri()
     val history = store.listRecentBackupHistory().map { it.toSummary() }
 
     val existingState = _status.value
-    val nextState = if (!report.isHealthy) {
+    val nextState = if (!report.isHealthy || adminStoreCorruptError != null) {
       HostRuntimeState.ERROR
     } else {
       existingState.state
     }
-    val nextError = if (!report.isHealthy) {
-      "Database integrity check failed (fail-closed): ${report.issues.joinToString("; ")}"
-    } else {
-      existingState.errorMessage
+    val nextError = when {
+      adminStoreCorruptError != null -> adminStoreCorruptError
+      !report.isHealthy -> "Database integrity check failed (fail-closed): ${report.issues.joinToString("; ")}"
+      else -> existingState.errorMessage
     }
 
     _status.value = rebuildDerivedPairing(
@@ -397,13 +476,20 @@ object HostController {
         currentLanAddress = detectedIp ?: existingState.currentLanAddress,
         receiptPublicKeyBase64Url = pk,
         tlsFingerprintHex = fp,
+        tlsCertExpiresAtMs = tlsHealth?.notAfterMs,
+        tlsCertExpiringSoon = tlsHealth?.isExpiringSoon == true,
+        tlsCertExpired = tlsHealth?.isExpired == true,
+        tlsSanMismatch = tlsHealth != null && !tlsHealth.matchesBindIp,
+        tlsWarningMessage = buildTlsWarningMessage(tlsHealth, detectedIp),
         pairingJoinCode = effectiveCode,
         isAdminPasswordConfigured = configured,
         isTeacherUnlocked = activeAdminToken != null,
         persistenceReady = report.isHealthy,
         recoveryReport = report,
         backupFolderUri = savedFolderUri,
-        hasAutoBackupPassphrase = !inMemoryAutoBackupPassphrase.isNullOrEmpty(),
+        hasAutoBackupPassphrase = synchronized(backupPassphraseLock) {
+          inMemoryAutoBackupPassphrase?.isNotEmpty() == true
+        },
         recentBackups = history,
         examStatus = currentExamStatus,
         readinessReport = readiness,
@@ -439,16 +525,120 @@ object HostController {
     val allowCreateReceipt = examStatus == ExamStatus.NOT_STARTED
     val pk = receiptKeyProviderProxy.getOrCreateKeyPair(allowCreate = allowCreateReceipt).publicKeyBase64Url()
     val fp = tlsCertificateProviderProxy.loadOrCreateKeyStore(allowCreate = true).spkiFingerprintHex
+    val bindIp = _status.value.currentLanAddress ?: LocalNetworkMonitor.resolveLocalLanIpv4Address(context.applicationContext)
+    val tlsHealth = runCatching { tlsCertificateProviderProxy.inspectCertificateHealth(bindIp = bindIp) }.getOrNull()
 
     val current = _status.value
     _status.value = rebuildDerivedPairing(
       current.copy(
         receiptPublicKeyBase64Url = pk,
         tlsFingerprintHex = fp,
+        tlsCertExpiresAtMs = tlsHealth?.notAfterMs,
+        tlsCertExpiringSoon = tlsHealth?.isExpiringSoon == true,
+        tlsCertExpired = tlsHealth?.isExpired == true,
+        tlsSanMismatch = tlsHealth != null && !tlsHealth.matchesBindIp,
+        tlsWarningMessage = buildTlsWarningMessage(tlsHealth, bindIp),
         errorMessage = if (current.state == HostRuntimeState.ERROR) current.errorMessage else null,
       ),
     )
     return fp to pk
+  }
+
+  /**
+   * Teacher-authenticated TLS certificate rotation (`SEC-P2.3-01`, `SEC-P2.3-03`).
+   * Refuses rotation while locked, while the server is running, or while an exam is `ACTIVE`
+   * so students' pinned connections are never invalidated mid-exam.
+   */
+  @Synchronized
+  fun rotateTlsCertificate(context: Context): Boolean {
+    initialize(context)
+    if (activeAdminToken == null) {
+      _status.value = _status.value.copy(
+        adminAuthError = "Unlock with teacher password before rotating the TLS certificate.",
+      )
+      return false
+    }
+    val current = _status.value
+    if (current.examStatus == ExamStatus.ACTIVE) {
+      _status.value = current.copy(
+        teacherErrorMessage = "Cannot rotate the TLS certificate while an exam is active.",
+      )
+      return false
+    }
+    if (current.state == HostRuntimeState.RUNNING || current.state == HostRuntimeState.STARTING) {
+      _status.value = current.copy(
+        teacherErrorMessage = "Stop the server before rotating the TLS certificate.",
+      )
+      return false
+    }
+    val provider = tlsCertificateProviderProxy.delegate
+    if (provider == null) {
+      _status.value = current.copy(
+        teacherErrorMessage = "TLS certificate provider is not initialized.",
+      )
+      return false
+    }
+    return try {
+      val rotated = provider.rotateCertificate()
+      val newFp = rotated.spkiFingerprintHex
+      val bindIp = current.currentLanAddress
+        ?: LocalNetworkMonitor.resolveLocalLanIpv4Address(context.applicationContext)
+      val health = provider.inspectCertificateHealth(bindIp = bindIp)
+      requireRoomStore().appendAudit(
+        timestampMs = System.currentTimeMillis(),
+        eventType = "TLS_CERTIFICATE_ROTATED",
+        actorType = "TEACHER",
+        actorId = "host_console",
+        summary = "Teacher rotated TLS certificate (fp=${newFp.take(12)}).",
+      )
+      _status.value = rebuildDerivedPairing(
+        current.copy(
+          state = if (current.state == HostRuntimeState.ERROR && current.tlsCertExpired) {
+            HostRuntimeState.STOPPED
+          } else {
+            current.state
+          },
+          errorMessage = if (current.tlsCertExpired) null else current.errorMessage,
+          tlsFingerprintHex = newFp,
+          tlsCertExpiresAtMs = health?.notAfterMs,
+          tlsCertExpiringSoon = health?.isExpiringSoon == true,
+          tlsCertExpired = health?.isExpired == true,
+          tlsSanMismatch = health != null && !health.matchesBindIp,
+          tlsWarningMessage = buildTlsWarningMessage(health, bindIp),
+          teacherActionMessage = "TLS certificate rotated. Have students scan the updated pairing QR code.",
+          teacherErrorMessage = null,
+        ),
+      )
+      true
+    } catch (e: Exception) {
+      _status.value = current.copy(
+        teacherErrorMessage = "TLS rotation failed: ${e.message ?: e.javaClass.simpleName}",
+      )
+      false
+    }
+  }
+
+  private fun buildTlsWarningMessage(
+    health: TlsCertificateHealth?,
+    bindIp: String?,
+  ): String? {
+    if (health == null) return null
+    if (health.isExpired) {
+      return "TLS certificate has expired. Rotate the certificate before starting an exam so students can scan the updated QR code."
+    }
+    if (health.isNotYetValid) {
+      return "TLS certificate is not yet valid (check device clock)."
+    }
+    val warnings = buildList {
+      if (health.isExpiringSoon) {
+        add("TLS certificate expires in ${health.daysRemaining} day(s). Rotate before your next exam.")
+      }
+      val normalizedBind = bindIp?.trim()?.takeIf { it.isNotEmpty() }
+      if (normalizedBind != null && !health.matchesBindIp) {
+        add("Network IP ($normalizedBind) is not in the TLS certificate SAN. Rotate the certificate and have students re-scan the QR code.")
+      }
+    }
+    return warnings.takeIf { it.isNotEmpty() }?.joinToString(" ")
   }
 
   fun runIntegrityCheckNow(context: Context): RecoveryReport {
@@ -488,6 +678,12 @@ object HostController {
 
   fun saveAutoBackupFolderUri(context: Context, uriString: String?) {
     initialize(context)
+    if (activeAdminToken == null) {
+      _status.value = _status.value.copy(
+        backupErrorMessage = "Unlock teacher controls before changing the backup folder.",
+      )
+      return
+    }
     val store = requireRoomStore()
     store.saveBackupTreeUri(uriString)
     _status.value = _status.value.copy(
@@ -498,13 +694,31 @@ object HostController {
   }
 
   fun setAutoBackupPassphrase(passphrase: String): Boolean {
-    if (passphrase.length < BackupCodec.MIN_PASSPHRASE_LENGTH) {
+    val chars = passphrase.toCharArray()
+    return try {
+      setAutoBackupPassphrase(chars)
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun setAutoBackupPassphrase(passphrase: CharArray): Boolean {
+    if (activeAdminToken == null) {
+      _status.value = _status.value.copy(
+        backupErrorMessage = "Unlock teacher controls before setting a backup passphrase.",
+      )
+      return false
+    }
+    if (passphrase.size < BackupCodec.MIN_PASSPHRASE_LENGTH) {
       _status.value = _status.value.copy(
         backupErrorMessage = "Backup passphrase must be at least ${BackupCodec.MIN_PASSPHRASE_LENGTH} characters.",
       )
       return false
     }
-    inMemoryAutoBackupPassphrase = passphrase
+    synchronized(backupPassphraseLock) {
+      inMemoryAutoBackupPassphrase?.fill('\u0000')
+      inMemoryAutoBackupPassphrase = passphrase.copyOf()
+    }
     _status.value = _status.value.copy(
       hasAutoBackupPassphrase = true,
       backupErrorMessage = null,
@@ -514,13 +728,22 @@ object HostController {
   }
 
   fun clearAutoBackupPassphrase() {
-    inMemoryAutoBackupPassphrase = null
+    wipeAutoBackupPassphrase()
     _status.value = _status.value.copy(
       hasAutoBackupPassphrase = false,
     )
   }
 
   fun exportBackupToUri(context: Context, uri: Uri, passphrase: String): Result<BackupExportResult> {
+    val chars = passphrase.toCharArray()
+    return try {
+      exportBackupToUri(context = context, uri = uri, passphrase = chars)
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun exportBackupToUri(context: Context, uri: Uri, passphrase: CharArray): Result<BackupExportResult> {
     initialize(context)
     if (activeAdminToken == null) {
       return Result.failure(IllegalStateException("Unlock teacher controls before exporting a backup."))
@@ -551,15 +774,21 @@ object HostController {
   }
 
   fun runAutomaticBackupIfConfigured(context: Context, reason: String): Boolean {
-    val passphrase = inMemoryAutoBackupPassphrase ?: return false
-    val folderStr = _status.value.backupFolderUri ?: roomStore?.getBackupTreeUri() ?: return false
-    val store = roomStore ?: return false
-    val service = backupServiceInstance ?: return false
+    val passphraseCopy = synchronized(backupPassphraseLock) {
+      inMemoryAutoBackupPassphrase?.copyOf()
+    } ?: return false
+    val folderStr = _status.value.backupFolderUri ?: roomStore?.getBackupTreeUri()
+    val store = roomStore
+    val service = backupServiceInstance
+    if (folderStr == null || store == null || service == null) {
+      passphraseCopy.fill('\u0000')
+      return false
+    }
     return try {
       val res = SafBackupManager.writeAutomaticBackupToTree(
         context = context,
         treeUri = Uri.parse(folderStr),
-        passphrase = passphrase,
+        passphrase = passphraseCopy,
         reason = reason,
         backupService = service,
         roomStore = store,
@@ -576,10 +805,21 @@ object HostController {
         recentBackups = store.listRecentBackupHistory().map { it.toSummary() },
       )
       false
+    } finally {
+      passphraseCopy.fill('\u0000')
     }
   }
 
   fun restoreBackupFromUri(context: Context, uri: Uri, passphrase: String): Result<BackupRestoreResult> {
+    val chars = passphrase.toCharArray()
+    return try {
+      restoreBackupFromUri(context = context, uri = uri, passphrase = chars)
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun restoreBackupFromUri(context: Context, uri: Uri, passphrase: CharArray): Result<BackupRestoreResult> {
     initialize(context)
     if (activeAdminToken == null) {
       return Result.failure(IllegalStateException("Unlock teacher controls before restoring a backup."))
@@ -646,6 +886,10 @@ object HostController {
     } catch (e: EngineException) {
       _status.value = _status.value.copy(adminAuthError = formatAdminAuthError(e))
       false
+    } catch (e: AdminCredentialStorageException) {
+      reportCriticalFailure("Admin credential store error (fail-closed): ${e.message}")
+      _status.value = _status.value.copy(adminAuthError = e.message ?: "Admin credential store error.")
+      false
     }
   }
 
@@ -665,17 +909,25 @@ object HostController {
     } catch (e: EngineException) {
       _status.value = _status.value.copy(adminAuthError = formatAdminAuthError(e))
       false
+    } catch (e: AdminCredentialStorageException) {
+      reportCriticalFailure("Admin credential store error (fail-closed): ${e.message}")
+      _status.value = _status.value.copy(adminAuthError = e.message ?: "Admin credential store error.")
+      false
     }
   }
 
-  fun lockTeacher() {
+  fun lockTeacher(context: Context? = null) {
     val token = activeAdminToken
     if (token != null) {
       runCatching { engineInstance?.logoutAdmin(token) }
     }
     activeAdminToken = null
-    inMemoryAutoBackupPassphrase = null
+    wipeAutoBackupPassphrase()
     pendingQuestionCsvRawText = null
+    val cleanupCtx = (context ?: appContext)?.applicationContext
+    if (cleanupCtx != null) {
+      runCatching { ReviewExportManager.cleanupCachedReviewPdfs(cleanupCtx) }
+    }
     _status.value = _status.value.copy(
       isTeacherUnlocked = false,
       hasAutoBackupPassphrase = false,
@@ -1157,6 +1409,12 @@ object HostController {
   private const val MAX_ROSTER_CSV_BYTES = 256 * 1024
 
   fun updatePairingJoinCode(code: String) {
+    if (activeAdminToken == null) {
+      _status.value = _status.value.copy(
+        adminAuthError = "Unlock with teacher password before changing the join code.",
+      )
+      return
+    }
     val normalized = code.trim().uppercase().filter { it.isLetterOrDigit() }.take(12)
     if (normalized.length < 4) return
     _status.value = rebuildDerivedPairing(_status.value.copy(pairingJoinCode = normalized))
@@ -1193,10 +1451,18 @@ object HostController {
     val changed = current.state == HostRuntimeState.RUNNING &&
       current.address != null &&
       current.address != newLanIp
+    val health = runCatching {
+      tlsCertificateProviderProxy.inspectCertificateHealth(bindIp = newLanIp)
+    }.getOrNull()
     _status.value = rebuildDerivedPairing(
       current.copy(
         currentLanAddress = newLanIp,
         networkChanged = changed,
+        tlsCertExpiresAtMs = health?.notAfterMs ?: current.tlsCertExpiresAtMs,
+        tlsCertExpiringSoon = health?.isExpiringSoon ?: current.tlsCertExpiringSoon,
+        tlsCertExpired = health?.isExpired ?: current.tlsCertExpired,
+        tlsSanMismatch = health != null && !health.matchesBindIp,
+        tlsWarningMessage = if (health != null) buildTlsWarningMessage(health, newLanIp) else current.tlsWarningMessage,
       ),
     )
   }
@@ -1257,6 +1523,12 @@ object HostController {
   }
 
   fun stopServerFromUi(context: Context) {
+    if (!_status.value.isAdminPasswordConfigured || activeAdminToken == null) {
+      _status.value = _status.value.copy(
+        adminAuthError = "Unlock with teacher password before stopping the server.",
+      )
+      return
+    }
     startServiceAction(context, ExamServerService.ACTION_STOP)
   }
 
@@ -1652,6 +1924,7 @@ class ExamServerService : Service() {
           NotificationManager.IMPORTANCE_LOW,
         ).apply {
           description = getString(R.string.notification_channel_description)
+          lockscreenVisibility = Notification.VISIBILITY_PRIVATE
           setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
@@ -1659,20 +1932,13 @@ class ExamServerService : Service() {
     }
   }
 
-  private fun buildStatusNotification(lanIp: String?, port: Int): Notification {
+  internal fun buildStatusNotification(lanIp: String?, port: Int): Notification {
     val openAppIntent = PendingIntent.getActivity(
       this,
       0,
       Intent(this, MainActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
       },
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-
-    val stopIntent = PendingIntent.getService(
-      this,
-      1,
-      Intent(this, ExamServerService::class.java).apply { action = ACTION_STOP },
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
@@ -1696,18 +1962,25 @@ class ExamServerService : Service() {
       "$baseAddressLine • ${suffixParts.joinToString(" • ")}"
     }
 
+    // Lock-screen redacted representation: hides LAN IP, port, and device status
+    // and exposes no unauthenticated control actions.
+    val publicNotification = NotificationCompat.Builder(this, CHANNEL_ID)
+      .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+      .setContentTitle(getString(R.string.notification_public_title))
+      .setContentText(getString(R.string.notification_public_text))
+      .setOngoing(true)
+      .setOnlyAlertOnce(true)
+      .build()
+
     return NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(android.R.drawable.stat_sys_upload_done)
       .setContentTitle(getString(R.string.notification_title_running))
       .setContentText(addressLine)
       .setOngoing(true)
       .setOnlyAlertOnce(true)
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setPublicVersion(publicNotification)
       .setContentIntent(openAppIntent)
-      .addAction(
-        android.R.drawable.ic_media_pause,
-        getString(R.string.notification_stop_action),
-        stopIntent,
-      )
       .build()
   }
 

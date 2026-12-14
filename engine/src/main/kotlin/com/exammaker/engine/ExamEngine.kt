@@ -2,6 +2,7 @@ package com.exammaker.engine
 
 import com.exammaker.engine.crypto.CanonicalJson
 import com.exammaker.engine.crypto.Ed25519KeyPair
+import com.exammaker.engine.crypto.Pbkdf2HmacSha256PinHasher
 import com.exammaker.engine.crypto.PinHasher
 import com.exammaker.engine.crypto.ReceiptKeyException
 import com.exammaker.engine.crypto.ReceiptKeyProvider
@@ -166,6 +167,10 @@ class ExamEngine(
     (examRepository as? TeacherMessageRepository) ?: InMemoryExamStore(),
   private val helpRequestRepository: HelpRequestRepository =
     (examRepository as? HelpRequestRepository) ?: InMemoryExamStore(),
+  private val adminPasswordHasher: Pbkdf2HmacSha256PinHasher = Pbkdf2HmacSha256PinHasher(
+    iterations = Pbkdf2HmacSha256PinHasher.DEFAULT_ADMIN_PASSWORD_ITERATIONS,
+    secureRandom = secureRandom,
+  ),
 ) {
   private val helloRateLimiter =
     SlidingWindowRateLimiter(config.helloMaxPerClientPerMinute, 60_000L)
@@ -187,6 +192,28 @@ class ExamEngine(
     SlidingWindowRateLimiter(1, 5_000L)
   private val helpRequestStudentRateLimiter =
     SlidingWindowRateLimiter(1, 30_000L)
+  private val lifecycleEventsRateLimiter =
+    SlidingWindowRateLimiter(config.lifecycleEventsMaxPerSessionPerMinute, 60_000L)
+  private val heartbeatRateLimiter =
+    SlidingWindowRateLimiter(config.heartbeatMaxPerSessionPerMinute, 60_000L)
+  private val examFetchRateLimiter =
+    SlidingWindowRateLimiter(config.examFetchMaxPerSessionPerMinute, 60_000L)
+  private val assetFetchRateLimiter =
+    SlidingWindowRateLimiter(config.assetFetchMaxPerSessionPerMinute, 60_000L)
+  private val submissionRateLimiter =
+    SlidingWindowRateLimiter(config.submissionMaxPerSessionPerMinute, 60_000L)
+  private val messagesFetchRateLimiter =
+    SlidingWindowRateLimiter(config.messagesFetchMaxPerSessionPerMinute, 60_000L)
+  private val sessionMutationRateLimiter =
+    SlidingWindowRateLimiter(config.sessionMutationMaxPerSessionPerMinute, 60_000L)
+  private val adminPasswordChangeRateLimiter =
+    SlidingWindowRateLimiter(config.adminPasswordChangeMaxPerAdminPerMinute, 60_000L)
+  private val teacherHeavyReadRateLimiter =
+    SlidingWindowRateLimiter(config.teacherHeavyReadMaxPerAdminPerMinute, 60_000L)
+
+  fun trackedLoginStudentRateLimitKeyCount(): Int = loginStudentRateLimiter.trackedKeyCount()
+
+  fun currentTimeMs(): Long = clock.nowMs()
 
   fun receiptPublicKeyBase64Url(): String {
     val runtime = examRepository.getRuntimeState()
@@ -247,10 +274,6 @@ class ExamEngine(
     if (!failedClientLimit.allowed) {
       throw rateLimitedException(failedClientLimit.retryAfterMs)
     }
-    val studentLimit = loginStudentRateLimiter.checkAndConsume(request.studentId, now)
-    if (!studentLimit.allowed) {
-      throw rateLimitedException(studentLimit.retryAfterMs)
-    }
 
     val exam = examRepository.getExamDefinition()
     val joinCodeMatches = exam != null && constantTimeEquals(request.joinCode, exam.joinCode)
@@ -267,7 +290,15 @@ class ExamEngine(
       throw invalidCredentialsException()
     }
 
+    // Only track verified roster IDs in loginStudentRateLimiter so unknown studentId probes
+    // cannot pollute heap buckets (SEC-P2.1-03).
+    val studentLimit = loginStudentRateLimiter.checkAndConsume(entry.studentId, now)
+    if (!studentLimit.allowed) {
+      throw rateLimitedException(studentLimit.retryAfterMs)
+    }
+
     if (entry.lockedByNotMe) {
+      pinHasher.verifyPin(request.pin, DUMMY_SALT_HEX, DUMMY_HASH_HEX)
       failedLoginClientLimiter.record(clientKey, now)
       throw EngineException(
         httpStatus = 401,
@@ -281,6 +312,7 @@ class ExamEngine(
 
     val lockoutUntil = entry.lockoutUntilMs
     if (lockoutUntil != null && now < lockoutUntil) {
+      pinHasher.verifyPin(request.pin, DUMMY_SALT_HEX, DUMMY_HASH_HEX)
       failedLoginClientLimiter.record(clientKey, now)
       val remainingMs = (lockoutUntil - now).coerceAtLeast(1L)
       throw EngineException(
@@ -419,6 +451,10 @@ class ExamEngine(
   fun confirmIdentity(bearerToken: String?): SessionState {
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
+    val limit = sessionMutationRateLimiter.checkAndConsume(session.sessionId, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
     return txRunner.runInTransaction {
       val current = sessionRepository.findSessionById(session.sessionId)
         ?: throw unauthorizedException(ErrorCode.SESSION_EXPIRED)
@@ -443,6 +479,10 @@ class ExamEngine(
   fun reportNotMe(bearerToken: String?) {
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
+    val limit = sessionMutationRateLimiter.checkAndConsume(session.sessionId, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
     val revoked = txRunner.runInTransaction {
       val current = sessionRepository.findSessionById(session.sessionId)
         ?: throw unauthorizedException(ErrorCode.SESSION_EXPIRED)
@@ -486,12 +526,20 @@ class ExamEngine(
   fun getSessionState(bearerToken: String?): SessionState {
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
+    val limit = sessionMutationRateLimiter.checkAndConsume(session.sessionId, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
     return buildSessionState(session, now)
   }
 
   fun getExam(bearerToken: String?): ExamPayload {
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
+    val limit = examFetchRateLimiter.checkAndConsume(session.sessionId, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
     requireIdentityConfirmed(session)
     val runtime = examRepository.getRuntimeState()
     requireExamEligibleForQuestions(runtime.status)
@@ -517,8 +565,16 @@ class ExamEngine(
   fun getAsset(bearerToken: String?, assetId: String): ExamAsset {
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
+    val limit = assetFetchRateLimiter.checkAndConsume(session.sessionId, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
     requireIdentityConfirmed(session)
-    if (assetId.isBlank() || assetId.length > 128 || assetId.contains("..") || assetId.contains('/') || assetId.contains('\\')) {
+    // SEC-P2.4-01: Prevent premature asset disclosure before exam start or while paused/ended.
+    val runtime = examRepository.getRuntimeState()
+    requireExamEligibleForQuestions(runtime.status)
+
+    if (!isValidBoundedIdentifier(assetId) || assetId.contains("..") || assetId.contains('/') || assetId.contains('\\')) {
       throw EngineException(
         httpStatus = 404,
         error = ErrorResponse(ErrorCode.NOT_FOUND, "Asset not found.", retryable = false),
@@ -529,11 +585,15 @@ class ExamEngine(
         httpStatus = 404,
         error = ErrorResponse(ErrorCode.NOT_FOUND, "Asset not found.", retryable = false),
       )
-    return exam.assets[assetId]
+    val asset = exam.assets[assetId]
       ?: throw EngineException(
         httpStatus = 404,
         error = ErrorResponse(ErrorCode.NOT_FOUND, "Asset not found.", retryable = false),
       )
+    // SEC-P2.4-03: Allowlist safe raster image MIME types matching OpenAPI contract.
+    val safeMime = normalizeAllowedAssetMimeType(asset.contentType)
+      ?: throw validationFailedException("Unsupported asset media type.")
+    return if (safeMime == asset.contentType) asset else asset.copy(contentType = safeMime)
   }
 
   fun submitAnswers(
@@ -560,6 +620,14 @@ class ExamEngine(
           retryable = false,
         ),
       )
+    }
+    // SEC-P2.4-03: Enforce identifier length and printable-character bounds before DB writes.
+    for (event in request.events) {
+      if (!isValidBoundedIdentifier(event.eventId) || !isValidBoundedIdentifier(event.questionId)) {
+        throw validationFailedException(
+          "eventId and questionId must be 1..$MAX_IDENTIFIER_LENGTH printable characters without control characters.",
+        )
+      }
     }
 
     val now = clock.nowMs()
@@ -768,11 +836,15 @@ class ExamEngine(
   }
 
   fun heartbeat(bearerToken: String?, request: HeartbeatRequest): HeartbeatResponse {
-    if (request.sessionId.isBlank() || request.lastKnownSequence < 0) {
+    if (!isValidBoundedIdentifier(request.sessionId) || request.lastKnownSequence < 0) {
       throw validationFailedException("Invalid heartbeat payload.")
     }
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
+    val limit = heartbeatRateLimiter.checkAndConsume(session.sessionId, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
     if (request.sessionId != session.sessionId) {
       throw validationFailedException("Session ID mismatch.")
     }
@@ -798,11 +870,17 @@ class ExamEngine(
   }
 
   fun submitExam(bearerToken: String?, request: SubmissionRequest): SubmissionResult {
-    if (request.sessionId.isBlank() || request.idempotencyKey.isBlank()) {
-      throw validationFailedException("Missing sessionId or idempotencyKey.")
+    if (!isValidBoundedIdentifier(request.sessionId) || !isValidBoundedIdentifier(request.idempotencyKey)) {
+      throw validationFailedException(
+        "sessionId and idempotencyKey must be 1..$MAX_IDENTIFIER_LENGTH printable characters without control characters.",
+      )
     }
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
+    val limit = submissionRateLimiter.checkAndConsume(session.sessionId, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
     if (request.sessionId != session.sessionId) {
       throw validationFailedException("Session ID mismatch.")
     }
@@ -846,6 +924,10 @@ class ExamEngine(
   fun getSubmission(bearerToken: String?): SubmissionResult {
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
+    val limit = submissionRateLimiter.checkAndConsume(session.sessionId, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
     val existing = submissionRepository.findSubmissionByStudent(session.examId, session.studentId)
     return if (existing == null) {
       SubmissionResult(state = SubmissionState.NOT_SUBMITTED, receipt = null)
@@ -862,10 +944,16 @@ class ExamEngine(
     }
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
+    val limit = lifecycleEventsRateLimiter.checkAndConsume(session.sessionId, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
     txRunner.runInTransaction {
       for (event in request.events) {
-        if (event.eventId.isBlank()) {
-          throw validationFailedException("Lifecycle eventId must not be blank.")
+        if (!isValidBoundedIdentifier(event.eventId)) {
+          throw validationFailedException(
+            "Lifecycle eventId must be 1..$MAX_IDENTIFIER_LENGTH printable characters without control characters.",
+          )
         }
         if ((event.durationMs ?: 0L) < 0L) {
           throw validationFailedException("Lifecycle durationMs must be >= 0.")
@@ -914,6 +1002,10 @@ class ExamEngine(
     }
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
+    val limit = messagesFetchRateLimiter.checkAndConsume(session.sessionId, now)
+    if (!limit.allowed) {
+      throw rateLimitedException(limit.retryAfterMs)
+    }
     val rosterEntry = rosterRepository.findByStudentId(session.studentId)
     val allVisible = teacherMessageRepository.listMessagesForExam(session.examId)
       .filter { isMessageVisibleToRosterEntry(it, session.studentId, rosterEntry) }
@@ -940,9 +1032,12 @@ class ExamEngine(
     bearerToken: String?,
     request: HelpRequestCreateRequest,
   ): StudentHelpRequestResponse {
+    if (request.requestId.any { ch -> ch.code < 0x20 || ch.code == 0x7F }) {
+      throw validationFailedException("requestId must not contain control characters or newlines.")
+    }
     val cleanRequestId = request.requestId.trim()
-    if (cleanRequestId.isEmpty() || cleanRequestId.length > 64) {
-      throw validationFailedException("requestId must be between 1 and 64 characters.")
+    if (!isValidBoundedIdentifier(cleanRequestId, maxLength = 64)) {
+      throw validationFailedException("requestId must be between 1 and 64 printable characters.")
     }
     val now = clock.nowMs()
     val session = authenticateStudent(bearerToken, now)
@@ -1086,6 +1181,25 @@ class ExamEngine(
     return computeStudentDeadlineMs(runtime, rosterEntry)
   }
 
+  fun isLiveSessionActive(sessionId: String, nowMs: Long = clock.nowMs()): Boolean {
+    val session = sessionRepository.findSessionById(sessionId) ?: return false
+    return session.revokedAtMs == null && session.tokenExpiresAtMs > nowMs
+  }
+
+  fun isSessionIdentityConfirmed(sessionId: String): Boolean {
+    val session = sessionRepository.findSessionById(sessionId) ?: return false
+    return session.identityConfirmed && session.revokedAtMs == null && session.tokenExpiresAtMs > clock.nowMs()
+  }
+
+  fun checkTeacherHeavyHttpRateLimit(adminToken: String?, clientKey: String = "default") {
+    val now = clock.nowMs()
+    val adminId = authenticateAdmin(adminToken, now)
+    val decision = teacherHeavyReadRateLimiter.checkAndConsume("$adminId:$clientKey", now)
+    if (!decision.allowed) {
+      throw rateLimitedException(decision.retryAfterMs)
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Teacher / Admin Authentication & Lifecycle (S3)
   // -------------------------------------------------------------------------
@@ -1107,8 +1221,8 @@ class ExamEngine(
           ),
         )
       }
-      val salt = pinHasher.newSaltHex()
-      val hash = pinHasher.hashPin(password, salt)
+      val salt = adminPasswordHasher.newSaltHex()
+      val hash = adminPasswordHasher.hashPin(password, salt)
       adminCredentialRepository.saveAdminPasswordRecord(
         AdminPasswordRecord(
           adminId = adminId,
@@ -1117,6 +1231,8 @@ class ExamEngine(
           failedAttempts = 0,
           lockoutUntilMs = null,
           updatedAtMs = now,
+          kdfAlgorithm = Pbkdf2HmacSha256PinHasher.ALGORITHM_ID,
+          kdfIterations = adminPasswordHasher.iterations,
         ),
       )
       val rawToken = TokenGenerator.generateRandomToken(secureRandom)
@@ -1162,13 +1278,13 @@ class ExamEngine(
 
     val record = adminCredentialRepository.getAdminPasswordRecord()
     if (record == null) {
-      pinHasher.verifyPin(password, DUMMY_SALT_HEX, DUMMY_HASH_HEX)
+      adminPasswordHasher.verifyPin(password, DUMMY_SALT_HEX, DUMMY_HASH_HEX)
       adminFailedClientLimiter.record(clientKey, now)
       throw EngineException(
         httpStatus = 401,
         error = ErrorResponse(
           code = ErrorCode.INVALID_CREDENTIALS,
-          message = "Teacher password has not been configured yet.",
+          message = "Incorrect teacher password.",
           retryable = false,
         ),
       )
@@ -1176,7 +1292,7 @@ class ExamEngine(
 
     val lockoutUntil = record.lockoutUntilMs
     if (lockoutUntil != null && now < lockoutUntil) {
-      pinHasher.verifyPin(password, DUMMY_SALT_HEX, DUMMY_HASH_HEX)
+      adminPasswordHasher.verifyPin(password, DUMMY_SALT_HEX, DUMMY_HASH_HEX)
       adminFailedClientLimiter.record(clientKey, now)
       throw EngineException(
         httpStatus = 401,
@@ -1189,7 +1305,7 @@ class ExamEngine(
       )
     }
 
-    val valid = pinHasher.verifyPin(password, record.passwordSaltHex, record.passwordHashHex)
+    val valid = verifyAdminPasswordRecord(password, record)
     if (!valid) {
       adminFailedClientLimiter.record(clientKey, now)
       val updated = txRunner.runInTransaction {
@@ -1240,11 +1356,33 @@ class ExamEngine(
       )
     }
 
+    val needsKdfUpgrade =
+      record.kdfAlgorithm != Pbkdf2HmacSha256PinHasher.ALGORITHM_ID ||
+        record.kdfIterations < adminPasswordHasher.iterations
+    val upgradedCredentials = if (needsKdfUpgrade) {
+      val upgradedSalt = adminPasswordHasher.newSaltHex()
+      val upgradedHash = adminPasswordHasher.hashPin(password, upgradedSalt)
+      upgradedSalt to upgradedHash
+    } else {
+      null
+    }
+
     return txRunner.runInTransaction {
       val fresh = adminCredentialRepository.getAdminPasswordRecord() ?: record
-      adminCredentialRepository.saveAdminPasswordRecord(
-        fresh.copy(failedAttempts = 0, lockoutUntilMs = null, updatedAtMs = now),
-      )
+      val updatedRecord = if (upgradedCredentials != null) {
+        fresh.copy(
+          passwordSaltHex = upgradedCredentials.first,
+          passwordHashHex = upgradedCredentials.second,
+          failedAttempts = 0,
+          lockoutUntilMs = null,
+          updatedAtMs = now,
+          kdfAlgorithm = Pbkdf2HmacSha256PinHasher.ALGORITHM_ID,
+          kdfIterations = adminPasswordHasher.iterations,
+        )
+      } else {
+        fresh.copy(failedAttempts = 0, lockoutUntilMs = null, updatedAtMs = now)
+      }
+      adminCredentialRepository.saveAdminPasswordRecord(updatedRecord)
       val rawToken = TokenGenerator.generateRandomToken(secureRandom)
       val expiresAtMs = now + config.sessionTokenTtlMs
       adminCredentialRepository.saveAdminToken(
@@ -1254,6 +1392,15 @@ class ExamEngine(
           expiresAtMs = expiresAtMs,
         ),
       )
+      if (upgradedCredentials != null) {
+        auditRepository.appendAudit(
+          timestampMs = now,
+          eventType = "ADMIN_PASSWORD_KDF_UPGRADED",
+          actorType = "TEACHER_ADMIN",
+          actorId = fresh.adminId,
+          summary = "Upgraded teacher admin password KDF to ${Pbkdf2HmacSha256PinHasher.ALGORITHM_ID} (${adminPasswordHasher.iterations} iterations).",
+        )
+      }
       auditRepository.appendAudit(
         timestampMs = now,
         eventType = "ADMIN_LOGIN_SUCCEEDED",
@@ -1268,14 +1415,19 @@ class ExamEngine(
   fun changeAdminPassword(adminToken: String?, currentPassword: String, newPassword: String) {
     val now = clock.nowMs()
     val adminId = authenticateAdmin(adminToken, now)
+    val changeLimit = adminPasswordChangeRateLimiter.checkAndConsume(adminId, now)
+    if (!changeLimit.allowed) {
+      throw rateLimitedException(changeLimit.retryAfterMs)
+    }
     validateAdminPasswordStrength(newPassword)
+    val currentTokenHash = extractBearerToken(adminToken)?.let { TokenGenerator.hashTokenHex(it) }
     val changed = txRunner.runInTransaction {
       val existing = adminCredentialRepository.getAdminPasswordRecord()
         ?: throw EngineException(
           httpStatus = 404,
           error = ErrorResponse(ErrorCode.NOT_FOUND, "Admin password is not configured.", retryable = false),
         )
-      if (!pinHasher.verifyPin(currentPassword, existing.passwordSaltHex, existing.passwordHashHex)) {
+      if (!verifyAdminPasswordRecord(currentPassword, existing)) {
         auditRepository.appendAudit(
           timestampMs = now,
           eventType = "ADMIN_PASSWORD_CHANGE_FAILED",
@@ -1285,8 +1437,8 @@ class ExamEngine(
         )
         return@runInTransaction false
       }
-      val newSalt = pinHasher.newSaltHex()
-      val newHash = pinHasher.hashPin(newPassword, newSalt)
+      val newSalt = adminPasswordHasher.newSaltHex()
+      val newHash = adminPasswordHasher.hashPin(newPassword, newSalt)
       adminCredentialRepository.saveAdminPasswordRecord(
         existing.copy(
           passwordSaltHex = newSalt,
@@ -1294,14 +1446,18 @@ class ExamEngine(
           failedAttempts = 0,
           lockoutUntilMs = null,
           updatedAtMs = now,
+          kdfAlgorithm = Pbkdf2HmacSha256PinHasher.ALGORITHM_ID,
+          kdfIterations = adminPasswordHasher.iterations,
         ),
       )
+      // Revoke all other previously issued admin sessions so stolen/stale tokens cannot persist (SEC-P2.1-06).
+      adminCredentialRepository.revokeAllAdminTokens(exceptTokenHashHex = currentTokenHash)
       auditRepository.appendAudit(
         timestampMs = now,
         eventType = "ADMIN_PASSWORD_CHANGED",
         actorType = "TEACHER_ADMIN",
         actorId = adminId,
-        summary = "Teacher admin password updated.",
+        summary = "Teacher admin password updated and other active admin sessions revoked.",
       )
       true
     }
@@ -1332,6 +1488,18 @@ class ExamEngine(
         summary = "Teacher admin locked session.",
       )
     }
+  }
+
+  private fun verifyAdminPasswordRecord(password: String, record: AdminPasswordRecord): Boolean {
+    if (record.kdfAlgorithm != Pbkdf2HmacSha256PinHasher.ALGORITHM_ID) {
+      return false
+    }
+    return adminPasswordHasher.verifyWithIterations(
+      secret = password,
+      saltHex = record.passwordSaltHex,
+      expectedHashHex = record.passwordHashHex,
+      iterationsOverride = record.kdfIterations,
+    )
   }
 
   private fun validateAdminPasswordStrength(password: String) {
@@ -2445,7 +2613,7 @@ class ExamEngine(
         ExamDefinition(
           examId = "exam_${UUID.randomUUID().toString().replace("-", "").take(8)}",
           title = "Imported Exam",
-          joinCode = "EXAM2026",
+          joinCode = generateRandomJoinCode(DEFAULT_JOIN_CODE_LENGTH, secureRandom),
           defaultDurationMs = 60 * 60_000L,
           questions = parsed.questions,
         )
@@ -2857,7 +3025,36 @@ class ExamEngine(
   companion object {
     private const val DUMMY_SALT_HEX = "00112233445566778899aabbccddeeff"
     private const val DUMMY_HASH_HEX = "0000000000000000000000000000000000000000000000000000000000000000"
+    private const val JOIN_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    const val DEFAULT_JOIN_CODE_LENGTH = 6
+    const val MAX_IDENTIFIER_LENGTH = 128
     const val MAX_STUDENT_MESSAGES_PAGE = 50
     const val MAX_TEACHER_MESSAGE_LENGTH = 280
+    val ALLOWED_ASSET_MIME_TYPES: Set<String> = setOf("image/png", "image/jpeg", "image/webp")
+
+    fun generateRandomJoinCode(
+      length: Int = DEFAULT_JOIN_CODE_LENGTH,
+      random: SecureRandom = SecureRandom(),
+    ): String {
+      require(length in 4..16) { "Join code length must be between 4 and 16." }
+      val sb = StringBuilder(length)
+      repeat(length) {
+        sb.append(JOIN_CODE_ALPHABET[random.nextInt(JOIN_CODE_ALPHABET.length)])
+      }
+      return sb.toString()
+    }
+
+    fun normalizeAllowedAssetMimeType(rawContentType: String?): String? {
+      val normalized = rawContentType?.substringBefore(';')?.trim()?.lowercase() ?: return null
+      return normalized.takeIf { it in ALLOWED_ASSET_MIME_TYPES }
+    }
+
+    fun isValidBoundedIdentifier(
+      value: String,
+      maxLength: Int = MAX_IDENTIFIER_LENGTH,
+    ): Boolean {
+      if (value.isBlank() || value.length > maxLength) return false
+      return value.none { ch -> ch.code < 0x20 || ch.code == 0x7F }
+    }
   }
 }

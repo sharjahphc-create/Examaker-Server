@@ -287,7 +287,11 @@ class RoomExamStore(
     actorId: String?,
     summary: String,
   ): AuditEntry = writeQueueLock.withLock {
-    AuditChainHasher.validateAppendInputs(timestampMs, eventType, actorType)
+    val cleanEventType = AuditChainHasher.sanitizeField(eventType)
+    val cleanActorType = AuditChainHasher.sanitizeField(actorType)
+    val cleanActorId = AuditChainHasher.sanitizeNullableField(actorId)
+    val cleanSummary = AuditChainHasher.sanitizeField(summary)
+    AuditChainHasher.validateAppendInputs(timestampMs, cleanEventType, cleanActorType)
     database.runInTransaction(
       Callable {
         val last = dao.findLastAuditEntry()
@@ -296,19 +300,19 @@ class RoomExamStore(
         val entryHash = AuditChainHasher.computeEntryHash(
           index = nextIndex,
           timestampMs = timestampMs,
-          eventType = eventType,
-          actorType = actorType,
-          actorId = actorId,
-          summary = summary,
+          eventType = cleanEventType,
+          actorType = cleanActorType,
+          actorId = cleanActorId,
+          summary = cleanSummary,
           previousHashHex = prevHash,
         )
         val entity = AuditEntryEntity(
           entryIndex = nextIndex,
           timestampMs = timestampMs,
-          eventType = eventType,
-          actorType = actorType,
-          actorId = actorId,
-          summary = summary,
+          eventType = cleanEventType,
+          actorType = cleanActorType,
+          actorId = cleanActorId,
+          summary = cleanSummary,
           previousHashHex = prevHash,
           entryHashHex = entryHash,
         )
@@ -369,6 +373,10 @@ class RoomExamStore(
 
   override fun revokeAdminToken(tokenHashHex: String) {
     dao.revokeAdminToken(tokenHashHex)
+  }
+
+  override fun revokeAllAdminTokens(exceptTokenHashHex: String?) {
+    dao.revokeAllAdminTokens(exceptTokenHashHex)
   }
 
   override fun getAdminPasswordRecord(): AdminPasswordRecord? = adminPasswordReader()

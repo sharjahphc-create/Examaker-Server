@@ -18,9 +18,11 @@
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.ExamMakerHost"
+        android:usesCleartextTraffic="false"
         tools:targetApi="36">
 
         <activity
@@ -37,9 +39,9 @@
         <!--
           Justification for specialUse foregroundServiceType:
           Unlike dataSync (which Android 15+ caps at 6 hours per 24h) or shortService (~3 min),
-          an offline classroom exam host runs an active local HTTP/TLS server for multi-hour exams
-          with no external cloud sync. It is started only by explicit teacher tap and has a persistent
-          notification with a Stop action.
+          an offline classroom exam host runs an active local HTTPS/TLS server for multi-hour exams
+          with no external cloud sync. It is started and stopped only from the authenticated in-app
+          teacher controls and displays a private persistent status notification.
         -->
         <service
             android:name=".host.service.ExamServerService"

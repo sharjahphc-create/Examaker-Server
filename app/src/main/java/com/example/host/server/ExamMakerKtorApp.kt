@@ -73,14 +73,57 @@ const val MAX_QUESTION_CSV_BODY_BYTES = 1_000_000
 
 private val WS_AUTHORIZED_SESSION_KEY = AttributeKey<StudentSession>("wsAuthorizedSession")
 
-private val FORBIDDEN_TOKEN_QUERY_PARAMS = listOf(
+private val FORBIDDEN_TOKEN_QUERY_PARAMS_LOWER = setOf(
   "token",
   "access_token",
   "auth",
   "authorization",
-  "sessionToken",
+  "sessiontoken",
+  "session_token",
+  "admintoken",
+  "admin_token",
   "bearer",
+  "pin",
+  "password",
 )
+
+private fun hasForbiddenTokenQueryParam(call: ApplicationCall): Boolean =
+  call.request.queryParameters.names().any { name ->
+    name.lowercase() in FORBIDDEN_TOKEN_QUERY_PARAMS_LOWER
+  }
+
+/**
+ * Enforces strict `Authorization: Bearer <token>` syntax at the HTTP boundary (`SEC-P2.1-07`).
+ * Missing headers return `null` so `:engine` returns the appropriate 401 response; headers that
+ * omit the `Bearer ` scheme or contain malformed whitespace fail immediately with 401.
+ */
+private fun extractStrictHttpBearerHeader(call: ApplicationCall): String? {
+  val raw = call.request.headers[HttpHeaders.Authorization] ?: return null
+  val trimmed = raw.trim()
+  if (trimmed.isEmpty()) return null
+  if (!trimmed.startsWith("Bearer ", ignoreCase = true)) {
+    throw EngineException(
+      httpStatus = 401,
+      error = ErrorResponse(
+        code = ErrorCode.INVALID_CREDENTIALS,
+        message = "Authorization header must use Bearer scheme.",
+        retryable = false,
+      ),
+    )
+  }
+  val token = trimmed.substring(7).trim()
+  if (token.isEmpty() || token.any { it.isWhitespace() }) {
+    throw EngineException(
+      httpStatus = 401,
+      error = ErrorResponse(
+        code = ErrorCode.INVALID_CREDENTIALS,
+        message = "Invalid Bearer token format.",
+        retryable = false,
+      ),
+    )
+  }
+  return "Bearer $token"
+}
 
 private fun payloadTooLargeException(maxBytes: Int): EngineException =
   EngineException(
@@ -183,7 +226,8 @@ fun Application.configureExamMakerRoutes(
       )
     }
     exception<Throwable> { call, cause ->
-      onStructuredLog("ERROR ${call.request.httpMethod.value} ${call.request.path()} -> 500: ${cause.javaClass.simpleName} (${cause.message?.take(120)})")
+      // Never log cause.message (may quote untrusted request payloads, tokens, or answers — SEC-P2.6-01).
+      onStructuredLog("ERROR ${call.request.httpMethod.value} ${call.request.path()} -> 500: ${cause.javaClass.simpleName}")
       call.respond(
         HttpStatusCode.InternalServerError,
         ErrorResponse(
@@ -207,6 +251,27 @@ fun Application.configureExamMakerRoutes(
     }
   }
 
+  // Global security headers + case-insensitive token/credential query-parameter guard (SEC-P2.1-01, SEC-P2.3-05).
+  intercept(ApplicationCallPipeline.Plugins) {
+    call.response.header(HttpHeaders.CacheControl, "no-store")
+    call.response.header(HttpHeaders.Pragma, "no-cache")
+    call.response.header("X-Content-Type-Options", "nosniff")
+    call.response.header("X-Frame-Options", "DENY")
+    call.response.header("Referrer-Policy", "no-referrer")
+
+    if (hasForbiddenTokenQueryParam(call)) {
+      call.respond(
+        HttpStatusCode.Unauthorized,
+        ErrorResponse(
+          code = ErrorCode.INVALID_CREDENTIALS,
+          message = "Tokens must be sent in the Authorization header, never in URLs.",
+          retryable = false,
+        ),
+      )
+      finish()
+    }
+  }
+
   routing {
     get("/v1/hello") {
       val clientKey = call.request.origin.remoteHost
@@ -220,69 +285,78 @@ fun Application.configureExamMakerRoutes(
     }
 
     post("/v1/session/confirm") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       call.respond(HttpStatusCode.OK, engine.confirmIdentity(auth))
     }
 
     post("/v1/session/not-me") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       engine.reportNotMe(auth)
       call.respond(HttpStatusCode.NoContent)
     }
 
     get("/v1/session/state") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       call.respond(HttpStatusCode.OK, engine.getSessionState(auth))
     }
 
     get("/v1/exam") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       call.respond(HttpStatusCode.OK, engine.getExam(auth))
     }
 
     get("/v1/assets/{assetId}") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       val assetId = call.parameters["assetId"].orEmpty()
       val asset = engine.getAsset(auth, assetId)
+      val safeMime = ExamEngine.normalizeAllowedAssetMimeType(asset.contentType)
+        ?: throw EngineException(
+          httpStatus = 422,
+          error = ErrorResponse(
+            code = ErrorCode.VALIDATION_FAILED,
+            message = "Unsupported asset media type.",
+            retryable = false,
+          ),
+        )
       call.respondBytes(
         bytes = asset.bytes,
-        contentType = ContentType.parse(asset.contentType),
+        contentType = ContentType.parse(safeMime),
         status = HttpStatusCode.OK,
       )
     }
 
     post("/v1/answers") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       val (batch, rawBytes) = readBoundedJson(call, AnswerBatchRequest.serializer(), MAX_ANSWER_BODY_BYTES)
       call.respond(HttpStatusCode.OK, engine.submitAnswers(auth, rawBytes, batch))
     }
 
     post("/v1/heartbeat") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       val (body, _) = readBoundedJson(call, HeartbeatRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
       call.respond(HttpStatusCode.OK, engine.heartbeat(auth, body))
     }
 
     post("/v1/submission") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       val (body, _) = readBoundedJson(call, SubmissionRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
       call.respond(HttpStatusCode.OK, engine.submitExam(auth, body))
     }
 
     get("/v1/submission") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       call.respond(HttpStatusCode.OK, engine.getSubmission(auth))
     }
 
     post("/v1/lifecycle-events") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       val (body, _) = readBoundedJson(call, LifecycleBatchRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
       engine.recordLifecycleEvents(auth, body)
       call.respond(HttpStatusCode.Accepted)
     }
 
     get("/v1/messages") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       val rawAfter = call.request.queryParameters["after"]
       val afterSeq = if (rawAfter == null) {
         0
@@ -300,32 +374,21 @@ fun Application.configureExamMakerRoutes(
     }
 
     post("/v1/help-request") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       val (body, _) = readBoundedJson(call, HelpRequestCreateRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
       call.respond(HttpStatusCode.OK, engine.createHelpRequest(auth, body))
     }
 
     get("/v1/help-request") {
-      val auth = call.request.headers[HttpHeaders.Authorization]
+      val auth = extractStrictHttpBearerHeader(call)
       call.respond(HttpStatusCode.OK, engine.getStudentHelpRequest(auth))
     }
 
     val liveWsAuthPlugin = createRouteScopedPlugin("LiveWsAuth") {
       onCall { call ->
-        if (FORBIDDEN_TOKEN_QUERY_PARAMS.any { !call.request.queryParameters[it].isNullOrBlank() }) {
-          call.respond(
-            HttpStatusCode.Unauthorized,
-            ErrorResponse(
-              code = ErrorCode.INVALID_CREDENTIALS,
-              message = "Tokens must be sent in the Authorization header, never in URLs.",
-              retryable = false,
-            ),
-          )
-          return@onCall
-        }
-        val auth = call.request.headers[HttpHeaders.Authorization]
         val clientKey = call.request.origin.remoteHost
         val authorizedSession = try {
+          val auth = extractStrictHttpBearerHeader(call)
           engine.authorizeLiveWebSocket(auth, clientKey)
         } catch (e: EngineException) {
           e.retryAfterSeconds?.let { seconds ->
@@ -362,24 +425,7 @@ fun Application.configureExamMakerRoutes(
     // Milestone S6 — Dedicated Teacher API (/v1/teacher/*, api/teacher-openapi.yaml)
     // Strictly separated from student tokens: student Bearer tokens always get 403 FORBIDDEN.
     // -----------------------------------------------------------------------
-    val teacherQueryGuardPlugin = createRouteScopedPlugin("TeacherQueryGuard") {
-      onCall { call ->
-        if (FORBIDDEN_TOKEN_QUERY_PARAMS.any { !call.request.queryParameters[it].isNullOrBlank() }) {
-          call.respond(
-            HttpStatusCode.Unauthorized,
-            ErrorResponse(
-              code = ErrorCode.INVALID_CREDENTIALS,
-              message = "Tokens must be sent in the Authorization header, never in URLs.",
-              retryable = false,
-            ),
-          )
-        }
-      }
-    }
-
     route("/v1/teacher") {
-      install(teacherQueryGuardPlugin)
-
       post("/login") {
         val clientKey = call.request.origin.remoteHost
         val (body, _) = readBoundedJson(call, TeacherLoginRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
@@ -395,51 +441,51 @@ fun Application.configureExamMakerRoutes(
       }
 
       post("/logout") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         engine.logoutAdmin(auth)
         call.respond(HttpStatusCode.NoContent)
       }
 
       get("/dashboard") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val section = call.request.queryParameters["section"]?.trim()?.takeIf { it.isNotEmpty() }
         call.respond(HttpStatusCode.OK, engine.getLiveDashboard(auth, section))
       }
 
       post("/exam/configure") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val (body, _) = readBoundedJson(call, ConfigureExamRequest.serializer(), MAX_TEACHER_JSON_BODY_BYTES)
         call.respond(HttpStatusCode.OK, engine.configureExam(auth, body))
       }
 
       post("/exam/start") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         call.respond(HttpStatusCode.OK, engine.startExam(auth).toControlResponse())
       }
 
       post("/exam/pause") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         call.respond(HttpStatusCode.OK, engine.pauseExam(auth).toControlResponse())
       }
 
       post("/exam/resume") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         call.respond(HttpStatusCode.OK, engine.resumeExam(auth).toControlResponse())
       }
 
       post("/exam/end") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         call.respond(HttpStatusCode.OK, engine.endExam(auth).toControlResponse())
       }
 
       post("/roster/import") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val (body, _) = readBoundedJson(call, RosterCsvImportRequest.serializer(), MAX_TEACHER_CSV_BODY_BYTES)
         call.respond(HttpStatusCode.OK, engine.importRosterCsv(auth, body))
       }
 
       post("/students/{studentId}/extend") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val studentId = call.parameters["studentId"].orEmpty()
         val (body, _) = readBoundedJson(call, ExtendDeadlineRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
         if (body.additionalMinutes !in 1..180) {
@@ -463,7 +509,7 @@ fun Application.configureExamMakerRoutes(
       }
 
       post("/students/{studentId}/approve-replacement") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val studentId = call.parameters["studentId"].orEmpty()
         engine.approveSessionReplacement(auth, studentId)
         call.respond(
@@ -476,7 +522,7 @@ fun Application.configureExamMakerRoutes(
       }
 
       post("/students/{studentId}/unlock") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val studentId = call.parameters["studentId"].orEmpty()
         engine.unlockStudentAccount(auth, studentId)
         call.respond(
@@ -489,7 +535,7 @@ fun Application.configureExamMakerRoutes(
       }
 
       post("/students/{studentId}/clear-not-me") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val studentId = call.parameters["studentId"].orEmpty()
         engine.clearNotMeLock(auth, studentId)
         call.respond(
@@ -502,7 +548,7 @@ fun Application.configureExamMakerRoutes(
       }
 
       post("/students/{studentId}/reset-pin") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val studentId = call.parameters["studentId"].orEmpty()
         val (body, _) = readBoundedJson(call, ResetPinRequest.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
         engine.resetStudentPin(auth, studentId, body.newPin)
@@ -516,19 +562,21 @@ fun Application.configureExamMakerRoutes(
       }
 
       get("/results") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
+        engine.checkTeacherHeavyHttpRateLimit(auth, call.request.origin.remoteHost)
         val section = call.request.queryParameters["section"]?.trim()?.takeIf { it.isNotEmpty() }
         call.respond(HttpStatusCode.OK, engine.getResultsReport(auth, section))
       }
 
       post("/regrade") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val (body, _) = readBoundedJson(call, RegradeRequest.serializer(), MAX_TEACHER_JSON_BODY_BYTES)
         call.respond(HttpStatusCode.OK, engine.regradeQuestion(auth, body))
       }
 
       get("/results/export") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
+        engine.checkTeacherHeavyHttpRateLimit(auth, call.request.origin.remoteHost)
         val section = call.request.queryParameters["section"]?.trim()?.takeIf { it.isNotEmpty() }
         val csv = engine.exportResultsCsv(auth, section)
         call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"exam_results.csv\"")
@@ -540,7 +588,7 @@ fun Application.configureExamMakerRoutes(
       }
 
       post("/makeup") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val (body, _) = readBoundedJson(call, MakeUpExamRequest.serializer(), MAX_TEACHER_JSON_BODY_BYTES)
         call.respond(HttpStatusCode.OK, engine.createMakeUpExam(auth, body))
       }
@@ -548,25 +596,25 @@ fun Application.configureExamMakerRoutes(
       // --- Tier 1 Teacher Routes (api/teacher-openapi.yaml 0.2.0-draft) ---
 
       post("/messages") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val (body, _) = readBoundedJson(call, TeacherMessageCreate.serializer(), MAX_STANDARD_JSON_BODY_BYTES)
         call.respond(HttpStatusCode.OK, engine.sendTeacherMessage(auth, body))
       }
 
       get("/help-requests") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val status = call.request.queryParameters["status"]?.trim()?.takeIf { it.isNotEmpty() } ?: "OPEN"
         call.respond(HttpStatusCode.OK, engine.listHelpRequests(auth, status))
       }
 
       post("/help-requests/{requestId}/resolve") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val requestId = call.parameters["requestId"].orEmpty()
         call.respond(HttpStatusCode.OK, engine.resolveHelpRequest(auth, requestId))
       }
 
       get("/students/{studentId}/review") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val studentId = call.parameters["studentId"].orEmpty()
         val includeCorrect = parseBooleanQueryParam(call.request.queryParameters["includeCorrectAnswers"], "includeCorrectAnswers")
         val includeScore = parseBooleanQueryParam(call.request.queryParameters["includeScore"], "includeScore")
@@ -582,7 +630,8 @@ fun Application.configureExamMakerRoutes(
       }
 
       get("/students/{studentId}/review.pdf") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
+        engine.checkTeacherHeavyHttpRateLimit(auth, call.request.origin.remoteHost)
         val studentId = call.parameters["studentId"].orEmpty()
         val includeCorrect = parseBooleanQueryParam(call.request.queryParameters["includeCorrectAnswers"], "includeCorrectAnswers")
         val includeScore = parseBooleanQueryParam(call.request.queryParameters["includeScore"], "includeScore")
@@ -613,7 +662,7 @@ fun Application.configureExamMakerRoutes(
       }
 
       get("/exam/questions/template") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val csv = engine.getQuestionCsvTemplate(auth)
         call.response.header(
           HttpHeaders.ContentDisposition,
@@ -627,7 +676,7 @@ fun Application.configureExamMakerRoutes(
       }
 
       post("/exam/questions/import") {
-        val auth = call.request.headers[HttpHeaders.Authorization]
+        val auth = extractStrictHttpBearerHeader(call)
         val (body, _) = readBoundedJson(call, QuestionCsvImportRequest.serializer(), MAX_QUESTION_CSV_BODY_BYTES)
         call.respond(HttpStatusCode.OK, engine.importQuestionsCsv(auth, body))
       }

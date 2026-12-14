@@ -1308,8 +1308,17 @@ class ExamEngineTest {
       assertEquals(ErrorCode.SESSION_EXPIRED, e.error.code)
     }
 
-    // Plaintext admin passwords must NEVER appear in audit logs
-    val auditSummary = engine.getAuditEntries(firstLogin.adminToken).joinToString("\n") { it.summary }
+    // Changing admin password revokes all OTHER previously issued admin tokens (SEC-P2.1-06)
+    try {
+      engine.getAuditEntries(firstLogin.adminToken)
+      fail("Expected prior admin token to be revoked after password change")
+    } catch (e: EngineException) {
+      assertEquals(401, e.httpStatus)
+      assertEquals(ErrorCode.SESSION_EXPIRED, e.error.code)
+    }
+
+    // Plaintext admin passwords must NEVER appear in audit logs (caller token stays valid)
+    val auditSummary = engine.getAuditEntries(relogin.adminToken).joinToString("\n") { it.summary }
     assertFalse(auditSummary.contains("CorrectHorse99!"))
     assertFalse(auditSummary.contains("UpdatedPass88!"))
     assertFalse(auditSummary.contains("WrongPass123!"))

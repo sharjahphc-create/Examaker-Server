@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.host.network.LocalNetworkMonitor
+import com.example.host.network.PinnedLocalTlsClient
 import com.example.host.persistence.ExamHostDatabase
 import com.example.host.power.HostReadinessProbe
 import com.example.host.server.ExamHttpServer
@@ -22,7 +23,6 @@ import com.exammaker.engine.certification.CertificationReportExporter
 import com.exammaker.engine.certification.OnDeviceDiagnosticBenchmark
 import com.exammaker.engine.certification.ScenarioStatus
 import com.exammaker.engine.certification.SerializableDeviceIdentity
-import com.exammaker.engine.crypto.Sha256
 import com.exammaker.engine.model.ExamStatus
 import com.exammaker.engine.readiness.HostReadinessReport
 import com.exammaker.engine.teacher.ConfigureExamRequest
@@ -36,14 +36,6 @@ import com.exammaker.engine.teacher.RegradeRequest
 import com.exammaker.engine.teacher.StudentReview
 import com.exammaker.engine.teacher.TeacherMessageCreate
 import java.io.File
-import java.net.URL
-import java.security.SecureRandom
-import java.security.cert.CertificateException
-import java.security.cert.X509Certificate
-import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,8 +59,13 @@ data class HostUiState(
   val helloProbeResult: String? = null,
   val isProbingHello: Boolean = false,
   val tlsFingerprintHex: String? = null,
+  val tlsCertExpiresAtMs: Long? = null,
+  val tlsCertExpiringSoon: Boolean = false,
+  val tlsCertExpired: Boolean = false,
+  val tlsSanMismatch: Boolean = false,
+  val tlsWarningMessage: String? = null,
   val receiptPublicKeyBase64Url: String? = null,
-  val pairingJoinCode: String = HostController.DEFAULT_PAIRING_JOIN_CODE,
+  val pairingJoinCode: String = HostController.generateDefaultPairingJoinCode(),
   val verificationCode: String? = null,
   val joinQrUri: String? = null,
   val isAdminPasswordConfigured: Boolean = false,
@@ -309,7 +306,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun lockTeacher() {
-    HostController.lockTeacher()
+    HostController.lockTeacher(getApplication())
   }
 
   fun clearAdminAuthError() {
@@ -366,22 +363,38 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun onExportBackupUriSelected(uri: Uri, passphrase: String) {
+    onExportBackupUriSelected(uri, passphrase.toCharArray())
+  }
+
+  fun onExportBackupUriSelected(uri: Uri, passphrase: CharArray) {
     viewModelScope.launch {
       isBackupBusy.value = true
-      withContext(Dispatchers.IO) {
-        HostController.exportBackupToUri(getApplication(), uri, passphrase)
+      try {
+        withContext(Dispatchers.IO) {
+          HostController.exportBackupToUri(getApplication(), uri, passphrase)
+        }
+      } finally {
+        passphrase.fill('\u0000')
+        isBackupBusy.value = false
       }
-      isBackupBusy.value = false
     }
   }
 
   fun onRestoreBackupUriSelected(uri: Uri, passphrase: String) {
+    onRestoreBackupUriSelected(uri, passphrase.toCharArray())
+  }
+
+  fun onRestoreBackupUriSelected(uri: Uri, passphrase: CharArray) {
     viewModelScope.launch {
       isBackupBusy.value = true
-      withContext(Dispatchers.IO) {
-        HostController.restoreBackupFromUri(getApplication(), uri, passphrase)
+      try {
+        withContext(Dispatchers.IO) {
+          HostController.restoreBackupFromUri(getApplication(), uri, passphrase)
+        }
+      } finally {
+        passphrase.fill('\u0000')
+        isBackupBusy.value = false
       }
-      isBackupBusy.value = false
     }
   }
 
@@ -653,6 +666,16 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun rotateTlsCertificate() {
+    viewModelScope.launch {
+      isTeacherBusy.value = true
+      withContext(Dispatchers.IO) {
+        HostController.rotateTlsCertificate(getApplication())
+      }
+      isTeacherBusy.value = false
+    }
+  }
+
   fun probeLocalHello() {
     val current = uiState.value
     if (current.runtimeState != HostRuntimeState.RUNNING) return
@@ -662,34 +685,11 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       val targetHost = current.address ?: "127.0.0.1"
       val result = withContext(Dispatchers.IO) {
         try {
-          val pinnedTrustManager = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = Unit
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
-              if (chain.isEmpty()) throw CertificateException("Empty server certificate chain")
-              val leaf = chain[0]
-              leaf.checkValidity()
-              val actualFp = Sha256.hashHex(leaf.publicKey.encoded)
-              if (!actualFp.equals(expectedFp, ignoreCase = true)) {
-                throw CertificateException("SPKI pin mismatch")
-              }
-            }
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-          }
-          val sslContext = SSLContext.getInstance("TLS").apply {
-            init(null, arrayOf(pinnedTrustManager), SecureRandom())
-          }
-          val url = URL("https://$targetHost:${current.port}/v1/hello")
-          val conn = (url.openConnection() as HttpsURLConnection).apply {
-            sslSocketFactory = sslContext.socketFactory
-            hostnameVerifier = HostnameVerifier { hostname, _ -> hostname == targetHost }
-            requestMethod = "GET"
-            connectTimeout = 2000
-            readTimeout = 2000
-          }
-          val code = conn.responseCode
-          val body = conn.inputStream.bufferedReader().use { it.readText() }
-          conn.disconnect()
-          "HTTPS $code ($targetHost, SPKI pinned): $body"
+          PinnedLocalTlsClient.probeHello(
+            targetHost = targetHost,
+            port = current.port,
+            expectedSpkiHex = expectedFp,
+          )
         } catch (e: Exception) {
           "TLS probe failed ($targetHost): ${e.message ?: e.javaClass.simpleName}"
         }
@@ -725,6 +725,11 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       helloProbeResult = probe,
       isProbingHello = flags.probing,
       tlsFingerprintHex = snapshot.tlsFingerprintHex,
+      tlsCertExpiresAtMs = snapshot.tlsCertExpiresAtMs,
+      tlsCertExpiringSoon = snapshot.tlsCertExpiringSoon,
+      tlsCertExpired = snapshot.tlsCertExpired,
+      tlsSanMismatch = snapshot.tlsSanMismatch,
+      tlsWarningMessage = snapshot.tlsWarningMessage,
       receiptPublicKeyBase64Url = snapshot.receiptPublicKeyBase64Url,
       pairingJoinCode = snapshot.pairingJoinCode,
       verificationCode = snapshot.verificationCode,

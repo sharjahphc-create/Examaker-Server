@@ -39,6 +39,18 @@ class ExamBackupService(
     passphrase: String,
     reason: String = "MANUAL_EXPORT",
   ): BackupExportResult {
+    val chars = passphrase.toCharArray()
+    return try {
+      exportEncryptedBackup(passphrase = chars, reason = reason)
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun exportEncryptedBackup(
+    passphrase: CharArray,
+    reason: String = "MANUAL_EXPORT",
+  ): BackupExportResult {
     val exportedAtMs = clock.nowMs()
     val payload = txRunner.runInTransaction {
       val exam = examRepository.getExamDefinition()
@@ -122,6 +134,18 @@ class ExamBackupService(
   fun restoreEncryptedBackup(
     encryptedBytes: ByteArray,
     passphrase: String,
+  ): BackupRestoreResult {
+    val chars = passphrase.toCharArray()
+    return try {
+      restoreEncryptedBackup(encryptedBytes = encryptedBytes, passphrase = chars)
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun restoreEncryptedBackup(
+    encryptedBytes: ByteArray,
+    passphrase: CharArray,
   ): BackupRestoreResult {
     val currentStatus = examRepository.getRuntimeState().status
     if (currentStatus == ExamStatus.ACTIVE) {

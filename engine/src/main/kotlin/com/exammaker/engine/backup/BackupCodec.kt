@@ -39,7 +39,21 @@ object BackupCodec {
     kdfIterations: Int = DEFAULT_KDF_ITERATIONS,
     secureRandom: SecureRandom = SecureRandom(),
   ): Pair<ByteArray, String> {
-    if (passphrase.length < MIN_PASSPHRASE_LENGTH) {
+    val chars = passphrase.toCharArray()
+    return try {
+      encrypt(payload, chars, kdfIterations, secureRandom)
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun encrypt(
+    payload: BackupBundlePayload,
+    passphrase: CharArray,
+    kdfIterations: Int = DEFAULT_KDF_ITERATIONS,
+    secureRandom: SecureRandom = SecureRandom(),
+  ): Pair<ByteArray, String> {
+    if (passphrase.size < MIN_PASSPHRASE_LENGTH) {
       throw BackupCryptoException("Backup passphrase must be at least $MIN_PASSPHRASE_LENGTH characters.")
     }
     require(kdfIterations >= 1_000) { "kdfIterations must be at least 1,000" }
@@ -92,6 +106,18 @@ object BackupCodec {
   fun decryptAndVerify(
     encryptedBytes: ByteArray,
     passphrase: String,
+  ): Pair<BackupBundlePayload, String> {
+    val chars = passphrase.toCharArray()
+    return try {
+      decryptAndVerify(encryptedBytes, chars)
+    } finally {
+      chars.fill('\u0000')
+    }
+  }
+
+  fun decryptAndVerify(
+    encryptedBytes: ByteArray,
+    passphrase: CharArray,
   ): Pair<BackupBundlePayload, String> {
     if (encryptedBytes.isEmpty()) {
       throw BackupCryptoException("Backup file is empty.")
@@ -188,11 +214,14 @@ object BackupCodec {
     return signedContainer.payload to recomputedPayloadHash
   }
 
-  private fun deriveAesKeyBytes(passphrase: String, salt: ByteArray, iterations: Int): ByteArray {
-    // Reuses Pbkdf2HmacSha256PinHasher's pure javax.crypto.Mac implementation (works on JVM 11+ & Android API 24+).
-    val hexKey = Pbkdf2HmacSha256PinHasher(iterations = iterations).hashPin(passphrase, salt.toLowerHex())
-    return hexKey.hexToBytes()
-  }
+  private fun deriveAesKeyBytes(passphrase: CharArray, salt: ByteArray, iterations: Int): ByteArray =
+    // Direct ByteArray derivation (no intermediate hex String of symmetric AES key; SEC-P2.2-02).
+    Pbkdf2HmacSha256PinHasher.deriveKeyBytes(
+      password = passphrase,
+      salt = salt,
+      iterations = iterations,
+      dkLen = 32,
+    )
 
   private fun buildAad(
     format: String,

@@ -56,14 +56,34 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `main AndroidManifest has no cleartext flags and debug build uses debug networkSecurityConfig`() {
+  fun `main AndroidManifest disables cleartext traffic explicitly and debug build uses debug networkSecurityConfig`() {
     val mainManifestFile = listOf(
       File("src/main/AndroidManifest.xml"),
       File("app/src/main/AndroidManifest.xml"),
     ).first { it.exists() }
     val mainManifestXml = mainManifestFile.readText()
-    assertFalse("Main manifest must not declare usesCleartextTraffic", mainManifestXml.contains("usesCleartextTraffic"))
-    assertFalse("Main manifest must not declare networkSecurityConfig", mainManifestXml.contains("networkSecurityConfig"))
+    assertTrue(
+      "Main manifest must explicitly declare android:usesCleartextTraffic=\"false\" (SEC-P2.5-05)",
+      mainManifestXml.contains("""android:usesCleartextTraffic="false""""),
+    )
+    assertFalse(
+      "Main manifest must never permit cleartext traffic",
+      mainManifestXml.contains("""android:usesCleartextTraffic="true""""),
+    )
+    assertTrue(
+      "Main manifest must reference @xml/network_security_config (SEC-P2.5-05)",
+      mainManifestXml.contains("""android:networkSecurityConfig="@xml/network_security_config""""),
+    )
+
+    val mainConfigFile = listOf(
+      File("src/main/res/xml/network_security_config.xml"),
+      File("app/src/main/res/xml/network_security_config.xml"),
+    ).firstOrNull { it.exists() }
+    assertNotNull("Main network_security_config.xml must exist in src/main", mainConfigFile)
+    assertTrue(
+      "Main network_security_config.xml must forbid cleartext traffic",
+      mainConfigFile!!.readText().contains("""cleartextTrafficPermitted="false""""),
+    )
 
     val debugConfigFile = listOf(
       File("src/debug/res/xml/network_security_config.xml"),

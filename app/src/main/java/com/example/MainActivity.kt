@@ -5,11 +5,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,6 +35,12 @@ import java.io.File
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    // Protect teacher credentials, one-time student PINs, answer keys, and pairing QR codes
+    // from screenshots, screen recordings, and Android Recents thumbnails.
+    window.setFlags(
+      WindowManager.LayoutParams.FLAG_SECURE,
+      WindowManager.LayoutParams.FLAG_SECURE,
+    )
     // Clean up any leftover temporary student review PDFs on app startup.
     runCatching { ReviewExportManager.cleanupCachedReviewPdfs(applicationContext) }
     enableEdgeToEdge()
@@ -45,10 +53,17 @@ class MainActivity : ComponentActivity() {
         var hasNotificationPermission by remember {
           mutableStateOf(checkNotificationPermission(context))
         }
-        var pendingBackupPassphrase by remember { mutableStateOf("") }
+        var pendingBackupPassphrase by remember { mutableStateOf<CharArray?>(null) }
         var pendingZipSection by remember { mutableStateOf<String?>(null) }
         var pendingZipIncludeCorrect by remember { mutableStateOf(false) }
         var pendingZipIncludeScore by remember { mutableStateOf(false) }
+
+        DisposableEffect(Unit) {
+          onDispose {
+            pendingBackupPassphrase?.fill('\u0000')
+            pendingBackupPassphrase = null
+          }
+        }
 
         val permissionLauncher = rememberLauncherForActivityResult(
           contract = ActivityResultContracts.RequestPermission(),
@@ -74,9 +89,11 @@ class MainActivity : ComponentActivity() {
           contract = ActivityResultContracts.CreateDocument(SafBackupManager.BACKUP_MIME_TYPE),
         ) { targetUri ->
           val passphrase = pendingBackupPassphrase
-          pendingBackupPassphrase = ""
-          if (targetUri != null && passphrase.isNotEmpty()) {
+          pendingBackupPassphrase = null
+          if (targetUri != null && passphrase != null && passphrase.isNotEmpty()) {
             hostViewModel.onExportBackupUriSelected(targetUri, passphrase)
+          } else {
+            passphrase?.fill('\u0000')
           }
         }
 
@@ -84,9 +101,11 @@ class MainActivity : ComponentActivity() {
           contract = ActivityResultContracts.OpenDocument(),
         ) { sourceUri ->
           val passphrase = pendingBackupPassphrase
-          pendingBackupPassphrase = ""
-          if (sourceUri != null && passphrase.isNotEmpty()) {
+          pendingBackupPassphrase = null
+          if (sourceUri != null && passphrase != null && passphrase.isNotEmpty()) {
             hostViewModel.onRestoreBackupUriSelected(sourceUri, passphrase)
+          } else {
+            passphrase?.fill('\u0000')
           }
         }
 
@@ -201,11 +220,13 @@ class MainActivity : ComponentActivity() {
           onSelectBackupFolder = { backupFolderLauncher.launch(null) },
           onArmAutoBackupPassphrase = hostViewModel::onArmAutoBackupPassphrase,
           onExportBackupNow = { passphrase ->
-            pendingBackupPassphrase = passphrase
+            pendingBackupPassphrase?.fill('\u0000')
+            pendingBackupPassphrase = passphrase.toCharArray()
             exportBackupLauncher.launch(SafBackupManager.defaultBackupFileName("export"))
           },
           onRestoreBackup = { passphrase ->
-            pendingBackupPassphrase = passphrase
+            pendingBackupPassphrase?.fill('\u0000')
+            pendingBackupPassphrase = passphrase.toCharArray()
             restoreBackupLauncher.launch(arrayOf("*/*"))
           },
           onRefreshReadiness = hostViewModel::refreshReadiness,

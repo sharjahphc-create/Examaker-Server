@@ -276,25 +276,29 @@ class InMemoryExamStore :
     actorId: String?,
     summary: String,
   ): AuditEntry = lock.withLock {
-    AuditChainHasher.validateAppendInputs(timestampMs, eventType, actorType)
+    val cleanEventType = AuditChainHasher.sanitizeField(eventType)
+    val cleanActorType = AuditChainHasher.sanitizeField(actorType)
+    val cleanActorId = AuditChainHasher.sanitizeNullableField(actorId)
+    val cleanSummary = AuditChainHasher.sanitizeField(summary)
+    AuditChainHasher.validateAppendInputs(timestampMs, cleanEventType, cleanActorType)
     val index = auditEntries.size.toLong()
     val prevHash = auditEntries.lastOrNull()?.entryHashHex ?: AuditChainHasher.GENESIS_HASH_HEX
     val entryHash = AuditChainHasher.computeEntryHash(
       index = index,
       timestampMs = timestampMs,
-      eventType = eventType,
-      actorType = actorType,
-      actorId = actorId,
-      summary = summary,
+      eventType = cleanEventType,
+      actorType = cleanActorType,
+      actorId = cleanActorId,
+      summary = cleanSummary,
       previousHashHex = prevHash,
     )
     val entry = AuditEntry(
       index = index,
       timestampMs = timestampMs,
-      eventType = eventType,
-      actorType = actorType,
-      actorId = actorId,
-      summary = summary,
+      eventType = cleanEventType,
+      actorType = cleanActorType,
+      actorId = cleanActorId,
+      summary = cleanSummary,
       previousHashHex = prevHash,
       entryHashHex = entryHash,
     )
@@ -353,6 +357,14 @@ class InMemoryExamStore :
   override fun revokeAdminToken(tokenHashHex: String) = lock.withLock {
     val existing = adminTokens[tokenHashHex] ?: return@withLock
     adminTokens[tokenHashHex] = existing.copy(revoked = true)
+  }
+
+  override fun revokeAllAdminTokens(exceptTokenHashHex: String?) = lock.withLock {
+    adminTokens.entries.forEach { (hash, record) ->
+      if (hash != exceptTokenHashHex && !record.revoked) {
+        adminTokens[hash] = record.copy(revoked = true)
+      }
+    }
   }
 
   override fun getAdminPasswordRecord(): AdminPasswordRecord? = lock.withLock {

@@ -25,7 +25,7 @@
     <string name="action_start_server">Start Server</string>
     <string name="action_stop_server">Stop Server</string>
     <string name="action_grant_notification_permission">Allow Status Notification</string>
-    <string name="notification_permission_rationale">ExamMaker Host uses a persistent notification while the exam server is running so you can monitor status and tap Stop anytime.</string>
+    <string name="notification_permission_rationale">ExamMaker Host uses a persistent notification while the exam server is running so you can monitor status and open the teacher console anytime.</string>
     <string name="join_qr_title">Student Join QR &amp; Verification</string>
     <string name="label_join_code">Room Join Code</string>
     <string name="action_apply_join_code">Update</string>
@@ -46,9 +46,10 @@
     <string name="milestone_s6">S6 — Teacher roster, dashboard, grading &amp; export (Done)</string>
     <string name="milestone_s7">S7 — Device certification tooling &amp; capacity register (Tooling Ready)</string>
     <string name="notification_channel_name">Exam Server Status</string>
-    <string name="notification_channel_description">Shows live status and a Stop button while the ExamMaker server is active.</string>
-    <string name="notification_stop_action">Stop</string>
+    <string name="notification_channel_description">Shows live server status while the ExamMaker server is active.</string>
     <string name="notification_title_running">ExamMaker Server Running</string>
+    <string name="notification_public_title">ExamMaker Host</string>
+    <string name="notification_public_text">Exam server is running.</string>
     <string name="address_unavailable">No local Wi-Fi IP detected (loopback only)</string>
     <string name="recovery_healthy_title">Database &amp; Audit Chain Verified</string>
     <string name="recovery_healthy_summary">Clean start • Exam: %1$s • %2$d answer events, %3$d submissions, %4$d audit entries verified.</string>

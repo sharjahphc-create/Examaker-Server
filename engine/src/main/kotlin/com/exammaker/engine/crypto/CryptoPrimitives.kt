@@ -11,6 +11,8 @@ import kotlinx.serialization.json.encodeToJsonElement
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
+import java.nio.CharBuffer
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -347,74 +349,174 @@ interface PinHasher {
  * Pure-JVM RFC 2898 PBKDF2-HMAC-SHA256 implemented over `javax.crypto.Mac("HmacSHA256")`.
  * Unlike `SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")` (which requires Android API 26+),
  * `HmacSHA256` works identically on JVM 11+ and Android API 24+.
+ *
+ * Security hardening (`SEC-P2.2-01`, `SEC-P2.2-02`):
+ * - Provides direct `ByteArray` key derivation ([deriveKeyBytes]) avoiding intermediate hex strings.
+ * - Zeroizes encoded password bytes, salt copies, and intermediate HMAC buffers in `finally`.
+ * - Supports explicit iteration overrides for seamless verification and upgrade of legacy hashes.
  */
 class Pbkdf2HmacSha256PinHasher(
-  val iterations: Int = 20_000,
+  val iterations: Int = DEFAULT_STUDENT_PIN_ITERATIONS,
   private val keyLengthBytes: Int = 32,
   private val secureRandom: SecureRandom = SecureRandom(),
 ) : PinHasher {
   init {
-    require(iterations >= 1_000) { "PIN hash iterations must be >= 1000" }
+    require(iterations >= MIN_ITERATIONS) { "PIN hash iterations must be >= $MIN_ITERATIONS" }
   }
 
   override fun newSaltHex(): String {
     val salt = ByteArray(16)
     secureRandom.nextBytes(salt)
-    return salt.toLowerHex()
+    return try {
+      salt.toLowerHex()
+    } finally {
+      salt.fill(0)
+    }
   }
 
-  override fun hashPin(pin: String, saltHex: String): String {
-    val derived = pbkdf2(
-      password = pin.toByteArray(Charsets.UTF_8),
-      salt = saltHex.hexToBytes(),
-      iterations = iterations,
-      dkLen = keyLengthBytes,
-    )
-    return derived.toLowerHex()
+  override fun hashPin(pin: String, saltHex: String): String =
+    hashWithIterations(pin, saltHex, iterations)
+
+  fun hashWithIterations(secret: String, saltHex: String, iterationsOverride: Int): String {
+    val chars = secret.toCharArray()
+    val saltBytes = saltHex.hexToBytes()
+    val derived = try {
+      deriveKeyBytes(
+        password = chars,
+        salt = saltBytes,
+        iterations = iterationsOverride,
+        dkLen = keyLengthBytes,
+      )
+    } finally {
+      chars.fill('\u0000')
+      saltBytes.fill(0)
+    }
+    return try {
+      derived.toLowerHex()
+    } finally {
+      derived.fill(0)
+    }
   }
 
-  override fun verifyPin(pin: String, saltHex: String, expectedHashHex: String): Boolean {
+  override fun verifyPin(pin: String, saltHex: String, expectedHashHex: String): Boolean =
+    verifyWithIterations(pin, saltHex, expectedHashHex, iterations)
+
+  fun verifyWithIterations(
+    secret: String,
+    saltHex: String,
+    expectedHashHex: String,
+    iterationsOverride: Int,
+  ): Boolean {
+    if (iterationsOverride < MIN_ITERATIONS || iterationsOverride > MAX_ITERATIONS) {
+      return false
+    }
     val expected = try {
       expectedHashHex.hexToBytes()
     } catch (_: IllegalArgumentException) {
       return false
     }
-    val actual = try {
-      hashPin(pin, saltHex).hexToBytes()
+    val saltBytes = try {
+      saltHex.hexToBytes()
     } catch (_: IllegalArgumentException) {
+      expected.fill(0)
       return false
     }
-    return MessageDigest.isEqual(actual, expected)
+    val chars = secret.toCharArray()
+    var actual: ByteArray? = null
+    return try {
+      actual = deriveKeyBytes(
+        password = chars,
+        salt = saltBytes,
+        iterations = iterationsOverride,
+        dkLen = expected.size.coerceAtLeast(1),
+      )
+      MessageDigest.isEqual(actual, expected)
+    } catch (_: IllegalArgumentException) {
+      false
+    } finally {
+      chars.fill('\u0000')
+      saltBytes.fill(0)
+      expected.fill(0)
+      actual?.fill(0)
+    }
   }
 
-  private fun pbkdf2(password: ByteArray, salt: ByteArray, iterations: Int, dkLen: Int): ByteArray {
-    val mac = Mac.getInstance("HmacSHA256")
-    mac.init(SecretKeySpec(password, "HmacSHA256"))
-    val hLen = mac.macLength
-    val blockCount = (dkLen + hLen - 1) / hLen
-    val dk = ByteArray(blockCount * hLen)
-    val intBuf = ByteArray(4)
+  companion object {
+    const val ALGORITHM_ID = "PBKDF2-HMAC-SHA256"
+    const val MIN_ITERATIONS = 1_000
+    const val MAX_ITERATIONS = 2_000_000
+    const val DEFAULT_STUDENT_PIN_ITERATIONS = 20_000
+    const val DEFAULT_ADMIN_PASSWORD_ITERATIONS = 210_000
 
-    for (blockIndex in 1..blockCount) {
-      intBuf[0] = (blockIndex ushr 24).toByte()
-      intBuf[1] = (blockIndex ushr 16).toByte()
-      intBuf[2] = (blockIndex ushr 8).toByte()
-      intBuf[3] = blockIndex.toByte()
-
-      mac.update(salt)
-      mac.update(intBuf)
-      var u = mac.doFinal()
-      val t = u.copyOf()
-
-      for (iter in 2..iterations) {
-        u = mac.doFinal(u)
-        for (i in t.indices) {
-          t[i] = (t[i].toInt() xor u[i].toInt()).toByte()
-        }
+    /**
+     * Derives raw key bytes directly from [password] and [salt] using RFC 2898 PBKDF2-HMAC-SHA256
+     * without allocating intermediate hex strings, wiping temporary secret buffers in `finally`.
+     */
+    fun deriveKeyBytes(
+      password: CharArray,
+      salt: ByteArray,
+      iterations: Int,
+      dkLen: Int = 32,
+    ): ByteArray {
+      require(iterations in MIN_ITERATIONS..MAX_ITERATIONS) {
+        "PBKDF2 iterations must be in $MIN_ITERATIONS..$MAX_ITERATIONS"
       }
-      System.arraycopy(t, 0, dk, (blockIndex - 1) * hLen, hLen)
+      require(dkLen > 0) { "Derived key length must be > 0" }
+
+      val byteBuffer = StandardCharsets.UTF_8.encode(CharBuffer.wrap(password))
+      val passwordBytes = ByteArray(byteBuffer.remaining())
+      byteBuffer.get(passwordBytes)
+      if (byteBuffer.hasArray()) {
+        byteBuffer.array().fill(0)
+      }
+
+      val intBuf = ByteArray(4)
+      var dk: ByteArray? = null
+      var u: ByteArray? = null
+      var t: ByteArray? = null
+
+      return try {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(passwordBytes, "HmacSHA256"))
+        val hLen = mac.macLength
+        val blockCount = (dkLen + hLen - 1) / hLen
+        val fullDk = ByteArray(blockCount * hLen)
+        dk = fullDk
+
+        for (blockIndex in 1..blockCount) {
+          intBuf[0] = (blockIndex ushr 24).toByte()
+          intBuf[1] = (blockIndex ushr 16).toByte()
+          intBuf[2] = (blockIndex ushr 8).toByte()
+          intBuf[3] = blockIndex.toByte()
+
+          mac.update(salt)
+          mac.update(intBuf)
+          val firstU = mac.doFinal()
+          u = firstU
+          val accT = firstU.copyOf()
+          t = accT
+
+          for (iter in 2..iterations) {
+            val nextU = mac.doFinal(u)
+            u?.fill(0)
+            u = nextU
+            for (i in accT.indices) {
+              accT[i] = (accT[i].toInt() xor nextU[i].toInt()).toByte()
+            }
+          }
+          System.arraycopy(accT, 0, fullDk, (blockIndex - 1) * hLen, hLen)
+          u?.fill(0)
+          accT.fill(0)
+        }
+        fullDk.copyOfRange(0, dkLen)
+      } finally {
+        passwordBytes.fill(0)
+        intBuf.fill(0)
+        u?.fill(0)
+        t?.fill(0)
+        dk?.fill(0)
+      }
     }
-    return dk.copyOfRange(0, dkLen)
   }
 }
 
