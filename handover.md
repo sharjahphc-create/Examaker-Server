@@ -279,5 +279,5 @@ The entire project test suite executes cleanly and is verified:
 - **P2.3 TLS, Certificates & Network Security (`SEC-P2.3-01` .. `SEC-P2.3-05`):** COMPLETE and VERIFIED (8 regression tests across `:engine` and `:app`).
 - **P2.4 API Authorization & Examination Integrity (`SEC-P2.4-01` .. `SEC-P2.4-03`):** COMPLETE and VERIFIED (7 regression tests across `:engine` and `:app`).
 - **P2.5 Android Platform & Local Device Security (`SEC-P2.5-01` .. `SEC-P2.5-05`):** COMPLETE and VERIFIED (5 regression tests in `SecurityP25PlatformHostTest` + `:app:minifyReleaseWithR8` verified).
-- **P2.6 Data Protection, Audit & Backup Security (`SEC-P2.6-01` .. `SEC-P2.6-04`):** COMPLETE and VERIFIED (6 new regression tests across `:engine` and `:app`; 246/246 total tests passing).
+- **P2.6 Data Protection, Audit & Backup Security (`SEC-P2.6-01` .. `SEC-P2.6-04`):** COMPLETE and VERIFIED (6 new regression tests across `:engine` and `:app`, including `ExamBackupService` `CharArray` overloads and `HostController.setLanIpProviderForTesting` CI test stabilization; 246/246 total tests passing + `:app:assembleDebug` verified).
 - **P2.7 Dependency & Build Security:** PENDING approval.

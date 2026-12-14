@@ -264,8 +264,9 @@
 | `./gradlew :app:minifyReleaseWithR8 --console=plain` | **PASSED** (exit 0) | Release R8 minification, resource shrinking, and ProGuard keep rules (`kotlinx.serialization`, Ktor/Netty reflection, Room, BouncyCastle, `Log` stripping) verified (P2.5). |
 | `./gradlew :engine:test :loadtest:test --console=plain` | **PASSED** (91/91 tests, 0 failures, 0 skipped) | `:engine:test`: **90/90 passed** across 14 test classes (including 2 new tests in `SecurityP26DataAuditEngineTest`, 4 in `SecurityP24ApiIntegrityEngineTest`, 3 in `SecurityP23TlsEngineTest`, 5 in `SecurityP22CryptoEngineTest`, and 7 in `SecurityP21AuthEngineTest`).<br>`:loadtest:test`: **1/1 passed** (`LoadTestRunnerTest`). |
 | `./gradlew :app:testDebugUnitTest --console=plain` | **PASSED** (155/155 tests, 0 failures, 0 skipped) | `:app:testDebugUnitTest`: **155/155 passed** across 21 test classes (including 4 new tests in `SecurityP26DataAuditHostTest`, 5 in `SecurityP25PlatformHostTest`, 3 in `SecurityP24ApiIntegrityHostTest`, 5 in `SecurityP23TlsNetworkHostTest`, 5 in `SecurityP22CryptoHostTest`, 8 in `SecurityP21AuthHostTest`, plus all Phase 1 reliability suites).<br>**Combined Total: 246/246 passed across 36 test classes (0 failures, 0 errors, 0 skipped).** |
+| `./gradlew :engine:test :loadtest:test :app:testDebugUnitTest :app:assembleDebug --console=plain` | **PASSED** (exit 0) | Full local verification of engine tests, load-test unit test, Android Robolectric/unit tests, and debug APK assembly after fixing `ExamBackupService` `CharArray` overloads and CI-deterministic `HostController.setLanIpProviderForTesting` in `SecurityP23TlsNetworkHostTest`. |
 | `compile_applet` | **PASSED** | Full AI Studio Android build succeeded. |
-| `.github/workflows/build.yml` (GitHub Actions) | **Awaiting a green GitHub run** | Workflow prepared; CI is verified only by a green GitHub Actions run reported by the owner. |
+| `.github/workflows/build.yml` (GitHub Actions) | **Awaiting a green GitHub run** | Prior run (`49322584792`) failed in `SecurityP23TlsNetworkHostTest` because the runner's real `eth0` LAN IP overrode the test's simulated IP; fixed via `HostController.setLanIpProviderForTesting` and awaiting push + green re-run. |
 
 ---
 
@@ -281,7 +282,8 @@
   - Removed `cause.message` from Ktor `StatusPages` unhandled exception logs (`ExamMakerKtorApp.kt`).
   - Normalized `\r`, `\n`, and `\u0000` in audit fields on append across `InMemoryExamStore` and `RoomExamStore` (`Repositories.kt`, `InMemoryRepositories.kt`, `RoomExamStore.kt`).
   - Purged cached student review PDFs from `cacheDir/review_pdfs/` immediately on `HostController.lockTeacher()` (`ExamServerService.kt`, `HostViewModel.kt`).
-  - Stored in-memory and pending backup passphrases as `CharArray?` wiped in place with `'\u0000'` across `ExamBackupService`, `SafBackupManager`, `HostController`, `HostViewModel`, and `MainActivity`.
+  - Stored in-memory and pending backup passphrases as `CharArray?` wiped in place with `'\u0000'` across `ExamBackupService`, `SafBackupManager`, `HostController`, `HostViewModel`, and `MainActivity` (including restored `ExamBackupService` `CharArray` overloads).
+- **CI Test Stabilization (`SecurityP23TlsNetworkHostTest` / `ExamServerService.kt`):** Added `@VisibleForTesting HostController.setLanIpProviderForTesting` so TLS certificate rotation/SAN mismatch tests do not pick up the GitHub Actions runner's host interface IP.
 - **P2.7:** Pending owner approval to proceed.
 
 ---
