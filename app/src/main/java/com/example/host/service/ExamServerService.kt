@@ -266,6 +266,8 @@ object HostController {
 
   private val receiptKeyProviderProxy = ContextBoundReceiptKeyProvider()
   private val tlsCertificateProviderProxy = ContextBoundTlsCertificateProvider()
+  @Volatile
+  private var lanIpProviderForTesting: (() -> String?)? = null
 
   val liveHub: LiveWebSocketHub = LiveWebSocketHub({ requireEngine() })
 
@@ -305,6 +307,7 @@ object HostController {
     adminPasswordStore = null
     receiptKeyProviderProxy.delegate = null
     tlsCertificateProviderProxy.delegate = null
+    lanIpProviderForTesting = null
     _status.value = ServerStatusSnapshot()
   }
 
@@ -317,6 +320,14 @@ object HostController {
   fun setTlsCertificateProviderForTesting(provider: AndroidKeystoreTlsCertificateProvider?) {
     tlsCertificateProviderProxy.delegate = provider
   }
+
+  @androidx.annotation.VisibleForTesting
+  fun setLanIpProviderForTesting(provider: (() -> String?)?) {
+    lanIpProviderForTesting = provider
+  }
+
+  private fun resolveLanIp(context: Context): String? =
+    lanIpProviderForTesting?.invoke() ?: LocalNetworkMonitor.resolveLocalLanIpv4Address(context.applicationContext)
 
   /**
    * Initializes app-private SQLite WAL storage, Keystore providers, startup integrity checks,
@@ -411,7 +422,7 @@ object HostController {
       )
     }
 
-    val detectedIp = LocalNetworkMonitor.resolveLocalLanIpv4Address(appCtx)
+    val detectedIp = resolveLanIp(appCtx)
     var tlsHealth: TlsCertificateHealth? = null
     val tProvider = tlsCertificateProviderProxy.delegate
     if (tProvider != null && tProvider.hasPersistedCertificate()) {
@@ -525,7 +536,7 @@ object HostController {
     val allowCreateReceipt = examStatus == ExamStatus.NOT_STARTED
     val pk = receiptKeyProviderProxy.getOrCreateKeyPair(allowCreate = allowCreateReceipt).publicKeyBase64Url()
     val fp = tlsCertificateProviderProxy.loadOrCreateKeyStore(allowCreate = true).spkiFingerprintHex
-    val bindIp = _status.value.currentLanAddress ?: LocalNetworkMonitor.resolveLocalLanIpv4Address(context.applicationContext)
+    val bindIp = _status.value.currentLanAddress ?: resolveLanIp(context.applicationContext)
     val tlsHealth = runCatching { tlsCertificateProviderProxy.inspectCertificateHealth(bindIp = bindIp) }.getOrNull()
 
     val current = _status.value
@@ -582,7 +593,7 @@ object HostController {
       val rotated = provider.rotateCertificate()
       val newFp = rotated.spkiFingerprintHex
       val bindIp = current.currentLanAddress
-        ?: LocalNetworkMonitor.resolveLocalLanIpv4Address(context.applicationContext)
+        ?: resolveLanIp(context.applicationContext)
       val health = provider.inspectCertificateHealth(bindIp = bindIp)
       requireRoomStore().appendAudit(
         timestampMs = System.currentTimeMillis(),

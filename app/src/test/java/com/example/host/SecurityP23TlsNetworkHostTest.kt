@@ -178,6 +178,7 @@ class SecurityP23TlsNetworkHostTest {
       InMemoryReceiptKeyProvider().apply { getOrCreateKeyPair(allowCreate = true) },
     )
     HostController.setTlsCertificateProviderForTesting(tlsProvider)
+    HostController.setLanIpProviderForTesting { activeIp }
     HostController.initialize(context)
 
     // Auto-rotated cleanly because examStatus == NOT_STARTED and server is STOPPED
@@ -192,7 +193,8 @@ class SecurityP23TlsNetworkHostTest {
     })
 
     // Network IP changes outside cert SANs -> tlsSanMismatch warning surfaced
-    HostController.onNetworkLanAddressChanged("172.16.99.5")
+    activeIp = "172.16.99.5"
+    HostController.onNetworkLanAddressChanged(activeIp)
     assertTrue(HostController.status.value.tlsSanMismatch)
     assertTrue(HostController.status.value.tlsWarningMessage?.contains("SAN") == true)
 
@@ -204,7 +206,6 @@ class SecurityP23TlsNetworkHostTest {
     // Unlock and rotate cleanly while NOT_STARTED -> updates SPKI fingerprint, clears SAN mismatch for new IP, appends audit
     assertTrue(HostController.unlockTeacher(context, "TeacherPass!2026"))
     val fpBeforeManualRotate = HostController.status.value.tlsFingerprintHex
-    activeIp = "172.16.99.5"
     assertTrue(HostController.rotateTlsCertificate(context))
     val afterManual = HostController.status.value
     assertNotEquals(fpBeforeManualRotate, afterManual.tlsFingerprintHex)
